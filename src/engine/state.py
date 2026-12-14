@@ -53,6 +53,14 @@ class WorkflowState(TypedDict, total=False):
     # Internal hydrated config
     _all_scenes: list[dict]
     _llm_models: dict[str, dict]
+    _workspace_id: str
+    _runtime_config: dict
+    _user_turn_count: int
+    _user_message_public_id: str
+    _short_term_memory_enabled: bool
+    _long_term_memory_enabled: bool
+    _channel: str
+    _request_id: str
     _rag_config: dict
     _suggestion_enabled: bool
     _intent_instructions: str

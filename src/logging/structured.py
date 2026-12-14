@@ -22,9 +22,10 @@ def log_request(
     model_id: str | None = None,
     tool_calls: list | None = None,
     rag_sources: list | None = None,
+    request_id: str | None = None,
 ) -> str:
     """Log a completed request. Returns request_id."""
-    request_id = uuid.uuid4().hex
+    request_id = request_id or uuid.uuid4().hex
     now = datetime.utcnow()
 
     session = next(get_db_session())

@@ -13,11 +13,20 @@ from src.storage.models import (
 )
 
 
-def _generate_slug(name: str) -> str:
-    """Generate URL-friendly slug from chatbot name."""
-    slug = re.sub(r"[^\w\u4e00-\u9fff-]", "-", name.strip().lower())
+def _is_ascii_slug(slug: str | None) -> bool:
+    """Slug must be pure ASCII words (URL-safe, no Chinese characters)."""
+    return bool(slug) and all(ord(ch) < 128 for ch in slug)
+
+
+def _generate_slug(name: str, bot_id: str) -> str:
+    """Generate URL-friendly slug from chatbot name.
+
+    Only ASCII word characters survive; pure-Chinese names yield nothing,
+    so we fall back to the chatbot id for a stable, unique, URL-safe address.
+    """
+    slug = re.sub(r"[^a-z0-9-]", "-", name.strip().lower())
     slug = re.sub(r"-+", "-", slug).strip("-")
-    return slug or f"bot-{uuid.uuid4().hex[:8]}"
+    return slug or bot_id
 
 
 def publish_bot(bot_id: str, user_id: str) -> dict:
@@ -35,7 +44,9 @@ def publish_bot(bot_id: str, user_id: str) -> dict:
             raise HTTPException(403, "Not your workspace")
 
         if bot.publish_status == "draft" and not bot.slug:
-            bot.slug = _generate_slug(bot.name)
+            bot.slug = _generate_slug(bot.name, bot.id)
+        elif not _is_ascii_slug(bot.slug):
+            bot.slug = _generate_slug(bot.name, bot.id)  # 清理历史中文 slug
 
         bot.publish_status = "published"
         session.commit()
@@ -68,6 +79,20 @@ def get_published_by_slug(slug: str) -> ChatbotModel | None:
         bot = (
             session.query(ChatbotModel)
             .filter_by(slug=slug, publish_status="published")
+            .first()
+        )
+        return bot
+    finally:
+        session.close()
+
+
+def get_published_by_id(bot_id: str) -> ChatbotModel | None:
+    """Find a published chatbot by its id (used when slug == bot id)."""
+    session = next(get_db_session())
+    try:
+        bot = (
+            session.query(ChatbotModel)
+            .filter_by(id=bot_id, publish_status="published")
             .first()
         )
         return bot

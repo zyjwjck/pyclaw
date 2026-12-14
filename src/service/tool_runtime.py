@@ -1,101 +1,161 @@
-"""Invoke ordinary tools bound to scenes (MCP excluded)."""
+"""HTTP tool execution with scope checks and explicit failure policies."""
 from __future__ import annotations
 
+import json
 import time
+from typing import Any
+from urllib.parse import urlparse
 
 import httpx
+from sqlalchemy.orm import Session
 
-from src.storage.models import get_db_session, ToolModel, SceneToolModel, UserModel
-from src.guard.failure import FailureHandler
-
-
-def _allowed(scope: dict, user_id: str, role: str) -> bool:
-    scope = scope or {"type": "all", "values": []}
-    kind = scope.get("type", "all")
-    if kind == "all":
-        return True
-    values = scope.get("values", []) or []
-    if kind == "user_ids":
-        return user_id in values
-    if kind == "roles":
-        return role in values
-    return False
+from src.guard.failure import CapabilityError, classify_http_error, execute_capability
+from src.storage.models import SceneToolModel, ToolModel, get_db_session
 
 
-def _call_http(tool: ToolModel, params: dict, failure_policy: dict) -> tuple[str, list[dict]]:
-    handler = FailureHandler(failure_policy)
+def _resolve_env(value: str) -> str:
+    if value.startswith("${") and value.endswith("}"):
+        import os
+        return os.getenv(value[2:-1], "")
+    return value
+
+
+def _validate_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Invalid tool URL")
+
+
+def execute_tool(
+    tool: ToolModel,
+    params: dict,
+    config: dict,
+    timeout: int = 30,
+    policy: dict | None = None,
+    idempotent: bool = False,
+) -> dict:
+    method = (tool.method or "POST").upper()
+    url = tool.url
+    headers = {k: _resolve_env(str(v)) for k, v in (tool.headers_json or {}).items()}
+    auth = tool.auth_config_json or {}
+    if auth.get("type") == "bearer":
+        headers["Authorization"] = f"Bearer {_resolve_env(auth.get('token', ''))}"
+    elif auth.get("type") == "api_key":
+        headers[auth.get("header", "X-API-Key")] = _resolve_env(auth.get("key", ""))
 
     def do_call():
-        headers = dict(tool.headers_json or {})
-        method = (tool.method or "GET").upper()
-        resp = httpx.request(
-            method,
-            tool.endpoint,
-            params=params if method == "GET" else None,
-            json=params if method != "GET" else None,
-            headers=headers,
-            timeout=5,
-        )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"HTTP {resp.status_code}")
-        return resp.text[:2000]
+        _validate_url(url)
+        with httpx.Client(timeout=timeout) as client:
+            if method == "GET":
+                response = client.get(url, params=params, headers=headers)
+            else:
+                response = client.request(method, url, json=params, headers=headers)
+            if response.status_code >= 400:
+                category, retryable = classify_http_error(response.status_code)
+                raise CapabilityError(
+                    "tool", tool.name, f"HTTP {response.status_code}: {response.text[:300]}",
+                    error_category=category, retryable=retryable,
+                )
+            try:
+                return response.json()
+            except Exception:
+                return {"text": response.text[:4000]}
 
-    result = handler.execute_with_retry("tool", do_call)
-    events = list(result.get("events", []))
-    if result["success"]:
-        return str(result["value"]), events
-    return "", events
+    result = execute_capability(
+        "tool", tool.name, policy, do_call,
+        method=method, idempotent=idempotent,
+    )
+    return {
+        "status": result.status,
+        "success": result.status == "success",
+        "data": result.value if result.status == "success" else None,
+        "response": result.response,
+        "events": result.events,
+        "attempts": result.attempts,
+        "error_category": result.error_category,
+    }
 
 
-def invoke_scene_tools(state: dict, scene: dict) -> tuple[str, list[dict], list[dict]]:
-    """Return (tool_context, events, tool_calls)."""
-    session = next(get_db_session())
+def check_permission(permission_scope: dict, user_role: str) -> bool:
+    if not permission_scope or permission_scope.get("type", "all") == "all":
+        return True
+    if permission_scope.get("type") == "roles":
+        return user_role in permission_scope.get("values", [])
+    return True
+
+
+def invoke_scene_tools(
+    state: dict, scene: dict
+) -> tuple[str, list[dict], list[dict], bool]:
+    """Invoke enabled scene tools.
+
+    Returns (context, events, tool_calls, hard_failure). A skipped/degraded
+    tool does not stop answer generation; failed/fallback does.
+    """
+    bot_id = state["bot_id"]
+    scene_id = scene.get("scene_id") or scene.get("id")
+    user_role = state.get("_user_role", "member")
+    global_policy = (state.get("_failure_policy") or {}).get("tool", {})
+    events: list[dict] = []
+    tool_calls: list[dict] = []
+    context_parts: list[str] = []
+    hard_failure = False
+
+    db: Session = next(get_db_session())
     try:
-        user = (
-            session.query(UserModel)
-            .filter_by(id=state.get("user_id", ""))
-            .first()
-        )
-        role = user.role if user else "member"
         bindings = (
-            session.query(SceneToolModel, ToolModel)
-            .join(ToolModel, SceneToolModel.tool_id == ToolModel.id)
-            .filter(SceneToolModel.scene_id == scene.get("scene_id"), SceneToolModel.enabled.is_(True))
+            db.query(SceneToolModel, ToolModel)
+            .join(ToolModel, ToolModel.id == SceneToolModel.tool_id)
+            .filter(SceneToolModel.scene_id == scene_id, SceneToolModel.enabled.is_(True))
             .all()
         )
-        context_parts: list[str] = []
-        events: list[dict] = []
-        tool_calls: list[dict] = []
-
         for binding, tool in bindings:
-            scope = binding.permission_scope_json or {"type": "all", "values": []}
-            if not _allowed(scope, state.get("user_id", ""), role):
-                events.append({"type": "tool_denied", "tool_id": tool.id, "scene_id": scene.get("scene_id")})
+            if not check_permission(binding.permission_scope_json or {}, user_role):
+                events.append({
+                    "type": "tool_permission_denied", "tool_id": tool.id,
+                    "tool_name": tool.name, "status": "skipped",
+                })
+                tool_calls.append({
+                    "tool_id": tool.id, "name": tool.name,
+                    "status": "skipped", "error_category": "permission_denied",
+                })
                 continue
 
-            started = time.time()
             params = dict(binding.params_json or {})
-            tool_context, tool_events = "", []
-            if tool.tool_type == "http":
-                tool_context, tool_events = _call_http(tool, params, binding.failure_policy_json or {})
-            elif tool.tool_type == "builtin":
-                tool_context = f"[Builtin tool {tool.name}] ok"
-            else:
-                tool_context = f"[Custom tool {tool.name}] registered"
-
-            events.extend(tool_events)
-            events.append({
-                "type": "tool_call",
-                "tool_id": tool.id,
-                "tool_name": tool.name,
-                "scene_id": scene.get("scene_id"),
-                "success": bool(tool_context),
+            for key, value in list(params.items()):
+                if isinstance(value, str) and value == "{{user_message}}":
+                    params[key] = state["messages"][-1].content if state.get("messages") else ""
+                elif isinstance(value, str) and value == "{{user_id}}":
+                    params[key] = state["user_id"]
+            binding_policy = dict(binding.failure_policy_json or {})
+            idempotent = bool(binding_policy.pop("idempotent", False))
+            action = binding_policy.get("action")
+            policy = global_policy if not action or action == "inherit" else {
+                **global_policy, **binding_policy,
+            }
+            started = time.time()
+            result = execute_tool(
+                tool, params, tool.config_json or {},
+                policy=policy, idempotent=idempotent,
+            )
+            events.extend(result["events"])
+            call = {
+                "tool_id": tool.id, "name": tool.name,
+                "status": "success" if result["success"] else result["status"],
+                "attempts": result["attempts"],
+                "error_category": result.get("error_category"),
                 "latency_ms": int((time.time() - started) * 1000),
-            })
-            tool_calls.append({"tool_id": tool.id, "name": tool.name, "success": bool(tool_context)})
-            if tool_context:
-                context_parts.append(f"[{tool.name} result]\n{tool_context}")
-
-        return "\n\n".join(context_parts), events, tool_calls
+            }
+            tool_calls.append(call)
+            if result["success"]:
+                serialized = json.dumps(result["data"], ensure_ascii=False, default=str)
+                context_parts.append(f"[{tool.name}]\n{serialized[:6000]}")
+            elif result["status"] in ("skipped", "degraded"):
+                context_parts.append(f"[{tool.name} unavailable; no result was supplied]")
+            else:
+                hard_failure = True
+                break
     finally:
-        session.close()
+        db.close()
+
+    return "\n\n".join(context_parts), events, tool_calls, hard_failure

@@ -98,21 +98,53 @@ class TestGraphCompilation:
 
 class TestMemoryIsolation:
     def test_session_key_format(self):
-        from src.memory.short_term import _session_key
-        assert _session_key("user1", "sess1") == "user1.sess1"
-        assert _session_key("user2", "sess1") != _session_key("user1", "sess1")
+        from src.memory.short_term import session_key
+        # Bot-isolated session key: bot_id:user_id.session_id
+        key1 = session_key("botA", "user1", "sess1")
+        key2 = session_key("botA", "user2", "sess1")
+        key3 = session_key("botB", "user1", "sess1")
+        assert key1 == "botA:user1.sess1"
+        assert key1 != key2
+        assert key1 != key3  # different bot
 
-    def test_long_term_memory_isolation(self, client):
+    def test_long_term_memory_isolation(self, client, monkeypatch):
         resp = client.post("/api/auth/register", json={"email": "mem@example.com", "password": "pass"})
         token = resp.json()["token"]
         client.headers.update({"Authorization": f"Bearer {token}"})
         bot = client.post("/api/chatbots", json={"name": "mem_bot", "config": {}}).json()
+
+        # Bypass the LLM extractor by mocking the llm caller via resolve_support_model
+        import src.memory.long_term as long_mem
+
+        def fake_extract(*args, **kwargs):
+            conversation = args[2] if len(args) > 2 else ""
+            facts = []
+            if "apples" in conversation:
+                facts = ["UserA likes apples"]
+            elif "bananas" in conversation:
+                facts = ["UserB likes bananas"]
+            from src.memory.long_term import normalize_fact
+            session = next(long_mem.get_db_session())
+            for content in facts:
+                try:
+                    session.add(long_mem.LongTermMemoryModel(
+                        user_id=args[0], chatbot_id=args[1], content=content,
+                        fingerprint=normalize_fact(content),
+                    ))
+                    session.commit()
+                except Exception:
+                    session.rollback()
+            session.close()
+            return {"status": "success", "added": len(facts), "model_id": "fake"}
+
+        monkeypatch.setattr(long_mem, "extract_and_save", fake_extract)
+
         from src.memory.long_term import get_long_term_memory, extract_and_save
         extract_and_save("userA", bot["id"], "UserA likes apples")
         extract_and_save("userB", bot["id"], "UserB likes bananas")
         memA = get_long_term_memory("userA", bot["id"])
         memB = get_long_term_memory("userB", bot["id"])
-        assert "apples" in memA
-        assert "bananas" in memB
+        assert "apples" in memA, f"userA mem missing apples: {memA!r}"
+        assert "bananas" in memB, f"userB mem missing bananas: {memB!r}"
         assert "bananas" not in memA
         assert "apples" not in memB

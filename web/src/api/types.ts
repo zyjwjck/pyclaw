@@ -12,7 +12,7 @@ export interface User {
 
 export type IntentRecognitionMode = 'single' | 'multi';
 export type AggregationMode = 'primary_with_supplement' | 'concatenate' | 'summarize';
-export type TaskType = 'chat' | 'rag';
+export type TaskType = 'chat' | 'rag' | 'agent_rag';
 
 export interface BotConfig {
   rag_preset?: string;
@@ -80,6 +80,7 @@ export interface KnowledgeBase {
   name: string;
   description: string;
   access_scope?: { type: string; values?: string[] };
+  is_enabled?: boolean;
   [key: string]: unknown;
 }
 
@@ -97,8 +98,8 @@ export interface BotVersion {
   version_no: number;
   change_note: string;
   created_at: string;
-  config_json?: string;
-  scenes_json?: string;
+  config?: Record<string, unknown>;
+  scenes?: Array<Record<string, unknown>>;
   [key: string]: unknown;
 }
 
@@ -134,6 +135,7 @@ export interface Tool {
   id: string;
   name: string;
   type: string;
+  method?: string;
   config: Record<string, unknown>;
   [key: string]: unknown;
 }

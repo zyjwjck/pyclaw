@@ -1,6 +1,8 @@
 openspec/
 .pytest_cache/
 
+dive-into-langgraph-main/
+dive-into-langgraph-main.zip
 log/
 需求.txt
 指令
@@ -10,6 +12,7 @@ __pycache__/
 *.pyc
 .env
 web/node_modules/
+.playwright-cli/
 .playwright-cli-kb.js
 restart_8213.bat
 

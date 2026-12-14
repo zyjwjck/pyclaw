@@ -1,5 +1,234 @@
-"""No-code configuration templates and setup helpers."""
+"""No-code configuration templates, setup helpers and runtime defaults."""
 from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any
+
+DEFAULT_FAILURE_MESSAGES = {
+    "rag": "知识检索暂时不可用，请稍后重试。",
+    "tool": "工具服务暂时不可用，请稍后重试。",
+}
+
+DEFAULT_WORKING_HOURS = {
+    "start": "09:00",
+    "end": "18:00",
+    "timezone": "Asia/Shanghai",
+    "outside_policy": "bot_continues",
+}
+
+RAG_ACTIONS = ("none", "retry", "degrade_to_no_rag", "fallback_message")
+TOOL_ACTIONS = ("none", "retry", "continue_without_result", "fallback_message")
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
+
+
+def _as_int(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _string_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value if isinstance(item, (str, int)) and str(item)]
+
+
+def _normalize_failure_policy(raw: dict, category: str) -> dict:
+    policies = raw.get("failure_policy")
+    source = policies.get(category) if isinstance(policies, dict) else None
+    source = source if isinstance(source, dict) else {}
+    allowed = RAG_ACTIONS if category == "rag" else TOOL_ACTIONS
+    aliases = {
+        "degrade": "degrade_to_no_rag" if category == "rag" else "continue_without_result",
+        "ignore": "degrade_to_no_rag" if category == "rag" else "continue_without_result",
+        "retry_then_fallback": "fallback_message",
+    }
+    action = source.get("action", "none")
+    action = aliases.get(action, action)
+    if action not in allowed:
+        action = "none"
+    retries = max(0, _as_int(source.get("retries"), 0))
+    return {
+        "action": action,
+        "retries": retries,
+        "fallback_msg": str(source.get("fallback_msg") or ""),
+    }
+
+
+def normalize_runtime_config(config: dict | None) -> dict:
+    """Return a copy with all runtime defaults and legacy aliases resolved.
+
+    Missing values receive defaults. Explicit false/zero/empty strings are kept.
+    The stored JSON is not rewritten by this function.
+    """
+    raw = deepcopy(config) if isinstance(config, dict) else {}
+    normalized = deepcopy(raw)
+
+    rotation = raw.get("model_rotation")
+    if rotation == "round_based":
+        rotation = "none"  # 轮次轮换已废弃，回落为固定模型
+    if rotation not in ("none", "char_based"):
+        rotation = "none"
+    normalized["model_rotation"] = rotation
+    normalized["model_strategy"] = "char_based" if rotation == "char_based" else "fixed"
+    normalized["model_pool"] = _string_list(raw.get("model_pool"))
+    normalized["primary_model"] = str(raw.get("primary_model") or "")
+    normalized["backup_model"] = str(raw.get("backup_model") or "")
+    # 上下文长度策略：不启用 / 超230K / 超1M；阈值由策略预设决定
+    strategy = raw.get("context_strategy")
+    if strategy not in ("none", "230k", "1m"):
+        strategy = "230k" if rotation == "char_based" else "none"
+    normalized["context_strategy"] = strategy
+    if strategy == "230k":
+        normalized["char_threshold"] = 230000
+    elif strategy == "1m":
+        normalized["char_threshold"] = 1000000
+    else:
+        normalized["char_threshold"] = 0
+    normalized["char_upgrade_model"] = str(raw.get("char_upgrade_model") or "")
+    failover = raw.get("model_failover")
+    normalized["model_failover"] = failover if failover in ("none", "next_model") else "none"
+
+    normalized["failure_policy"] = {
+        **(raw.get("failure_policy") if isinstance(raw.get("failure_policy"), dict) else {}),
+        "rag": _normalize_failure_policy(raw, "rag"),
+        "tool": _normalize_failure_policy(raw, "tool"),
+    }
+
+    normalized["handoff_enabled"] = _as_bool(raw.get("handoff_enabled"), False)
+    normalized["handoff_keywords"] = _string_list(raw.get("handoff_keywords"))
+    intent_ids = raw.get("handoff_scene_ids", raw.get("handoff_intent_ids"))
+    normalized["handoff_scene_ids"] = _string_list(intent_ids)
+    normalized["handoff_low_confidence_enabled"] = _as_bool(
+        raw.get("handoff_low_confidence_enabled"), True
+    )
+    threshold = _as_float(raw.get("handoff_confidence_threshold"), 0.6)
+    normalized["handoff_confidence_threshold"] = min(1.0, max(0.0, threshold))
+    normalized["handoff_wait_time"] = max(0, _as_int(raw.get("handoff_wait_time"), 60))
+    normalized["max_queue_seconds"] = max(
+        1, _as_int(raw.get("max_queue_seconds"), max(300, normalized["handoff_wait_time"] * 5))
+    )
+    hours = raw.get("working_hours") if isinstance(raw.get("working_hours"), dict) else {}
+    normalized["working_hours"] = {**DEFAULT_WORKING_HOURS, **hours}
+    if normalized["working_hours"].get("outside_policy") not in ("bot_continues", "queue"):
+        normalized["working_hours"]["outside_policy"] = "bot_continues"
+    for key in ("handoff_queue_message", "handoff_timeout_message", "handoff_off_hours_message"):
+        normalized[key] = str(raw.get(key) or "")
+
+    normalized["short_term_memory_enabled"] = _as_bool(
+        raw.get("short_term_memory_enabled"), True
+    )
+    normalized["long_term_memory_enabled"] = _as_bool(raw.get("long_term_memory_enabled"), True)
+    normalized["long_term_memory_every_turns"] = max(
+        1, _as_int(raw.get("long_term_memory_every_turns"), 5)
+    )
+    normalized["feedback_enabled"] = _as_bool(raw.get("feedback_enabled"), True)
+    normalized["suggestion_enabled"] = _as_bool(raw.get("suggestion_enabled"), True)
+    return normalized
+
+
+def _as_float(value: Any, default: float) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def validate_runtime_config(config: dict | None) -> list[str]:
+    """Validate user-submitted runtime settings before persistence."""
+    if config is None:
+        return []
+    if not isinstance(config, dict):
+        return ["Bot configuration must be an object"]
+
+    errors: list[str] = []
+
+    def check_enum(key: str, allowed: tuple[str, ...]):
+        if key in config and config[key] not in allowed:
+            errors.append(f"{key} must be one of {', '.join(allowed)}")
+
+    check_enum("context_strategy", ("none", "230k", "1m"))
+    check_enum("model_failover", ("none", "next_model"))
+    for key in ("primary_model", "backup_model", "char_upgrade_model"):
+        if key in config and not isinstance(config[key], str):
+            errors.append(f"{key} must be a string")
+    if "char_threshold" in config:
+        value = config["char_threshold"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            errors.append("char_threshold must be a non-negative number")
+    if "model_pool" in config and not (
+        isinstance(config["model_pool"], list)
+        and all(isinstance(item, str) and item for item in config["model_pool"])
+    ):
+        errors.append("model_pool must be a list of model IDs")
+    for key, minimum in (
+        ("model_rotation_every_n_turns", 1),
+        ("handoff_wait_time", 0),
+        ("max_queue_seconds", 1),
+        ("long_term_memory_every_turns", 1),
+    ):
+        if key in config:
+            value = config[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                errors.append(f"{key} must be an integer >= {minimum}")
+    if "handoff_confidence_threshold" in config:
+        value = config["handoff_confidence_threshold"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+            errors.append("handoff_confidence_threshold must be between 0 and 1")
+
+    for key in (
+        "handoff_enabled", "handoff_low_confidence_enabled",
+        "short_term_memory_enabled", "long_term_memory_enabled",
+        "feedback_enabled", "suggestion_enabled",
+    ):
+        if key in config and not isinstance(config[key], bool):
+            errors.append(f"{key} must be a boolean")
+
+    policies = config.get("failure_policy")
+    if policies is not None and not isinstance(policies, dict):
+        errors.append("failure_policy must be an object")
+    elif isinstance(policies, dict):
+        for category, allowed in (("rag", RAG_ACTIONS), ("tool", TOOL_ACTIONS)):
+            if category not in policies:
+                continue
+            policy = policies[category]
+            if not isinstance(policy, dict):
+                errors.append(f"failure_policy.{category} must be an object")
+                continue
+            action = policy.get("action", "none")
+            if action not in allowed:
+                errors.append(f"failure_policy.{category}.action is invalid")
+            if "retries" in policy:
+                retries = policy["retries"]
+                if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+                    errors.append(f"failure_policy.{category}.retries must be an integer >= 0")
+            if "fallback_msg" in policy and not isinstance(policy["fallback_msg"], str):
+                errors.append(f"failure_policy.{category}.fallback_msg must be a string")
+
+    hours = config.get("working_hours")
+    if hours is not None and not isinstance(hours, dict):
+        errors.append("working_hours must be an object")
+    elif isinstance(hours, dict):
+        from datetime import time as dtime
+        for key in ("start", "end"):
+            if key in hours:
+                try:
+                    dtime.fromisoformat(str(hours[key]))
+                except ValueError:
+                    errors.append(f"working_hours.{key} must be HH:MM")
+        if "outside_policy" in hours and hours["outside_policy"] not in ("bot_continues", "queue"):
+            errors.append("working_hours.outside_policy must be bot_continues or queue")
+
+    return errors
+
 
 SCENE_TEMPLATES = [
     {
@@ -31,7 +260,7 @@ SCENE_TEMPLATES = [
 WIZARD_STEPS = ["bot", "intents", "tasks", "result"]
 
 MAX_INTENTS_PER_BOT = 10
-TASK_TYPES = ("chat", "rag")
+TASK_TYPES = ("chat", "rag", "agent_rag")
 
 # Application-level templates. Each template creates a whole ChatBot with its
 # own config and a set of intents (scenes), unlike SCENE_TEMPLATES above which

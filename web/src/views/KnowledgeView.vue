@@ -14,6 +14,15 @@ const knowledgeBases = ref<KnowledgeBase[]>([]);
 const bots = ref<Bot[]>([]);
 const documents = ref<Array<Record<string, unknown>>>([]);
 const jobs = ref<Array<Record<string, unknown>>>([]);
+const showJobHistory = ref(false);
+const jobHistoryDoc = ref<Record<string, unknown> | null>(null);
+function openJobHistory(doc: Record<string, unknown>): void {
+  jobHistoryDoc.value = doc;
+  showJobHistory.value = true;
+}
+function getJobsForDoc(docId: string): Array<Record<string, unknown>> {
+  return jobs.value.filter(j => String(j.doc_id) === docId);
+}
 const loading = ref(true);
 const uploading = ref(false);
 const uploadPreset = ref('standard');
@@ -130,6 +139,21 @@ async function removeKb(kb: KnowledgeBase): Promise<void> {
   }
 }
 
+async function toggleKb(kb: KnowledgeBase): Promise<void> {
+  const action = kb.is_enabled ? '停用' : '启用';
+  if (!await askConfirm(
+    `确认${action}知识库「${kb.name}」？${kb.is_enabled ? '停用后该知识库的索引保留不再参与召回，可随时重新启用。' : ''}`,
+    action + '知识库',
+  )) return;
+  try {
+    const result = await api<{ is_enabled: boolean }>(`/api/knowledge-bases/${kb.id}/toggle`, { method: 'POST' });
+    kb.is_enabled = result.is_enabled;
+    showToast(result.is_enabled ? '已启用，索引可用于召回' : '已停用，索引保留但不参与召回', 'success');
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : '操作失败', 'error');
+  }
+}
+
 async function createKb(): Promise<void> {
   if (!createName.value.trim()) {
     showToast('请输入知识库名称', 'error');
@@ -215,6 +239,21 @@ async function saveRename(): Promise<void> {
     showToast('已重命名', 'success');
   } catch (error) {
     showToast(error instanceof Error ? error.message : '失败', 'error');
+  }
+}
+
+async function toggleDocument(doc: Record<string, unknown>): Promise<void> {
+  const action = doc.is_enabled ? '停用' : '启用';
+  if (!await askConfirm(
+    `确认${action}文档「${doc.name}」？${doc.is_enabled ? '停用后索引保留但不参与召回，可随时重新启用。' : ''}`,
+    action + '文档',
+  )) return;
+  try {
+    const result = await api<{ is_enabled: boolean }>(`/api/rag-documents/${doc.id}/toggle`, { method: 'POST' });
+    doc.is_enabled = result.is_enabled;
+    showToast(result.is_enabled ? '已启用文档' : '已停用文档', 'success');
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : '操作失败', 'error');
   }
 }
 
@@ -340,12 +379,25 @@ onMounted(loadKbs);
         <button class="btn btn-primary" @click="showCreate = true">+ 新建知识库</button>
       </div>
       <div v-else class="app-grid">
-        <div v-for="kb in knowledgeBases" :key="kb.id" class="app-card" @click="openDetail(kb.id)">
-          <div class="app-card-title">📚 {{ kb.name }}</div>
+        <div
+          v-for="kb in knowledgeBases"
+          :key="kb.id"
+          class="app-card"
+          :class="{ 'kb-disabled': !kb.is_enabled }"
+          @click="openDetail(kb.id)"
+        >
+          <div class="app-card-title">
+            📚 {{ kb.name }}
+            <span
+              class="badge kb-state-badge"
+              :style="kb.is_enabled
+                ? { background: '#dcfce7', color: '#15803d' }
+                : { background: '#f3f4f6', color: '#6b7280' }"
+            >{{ kb.is_enabled ? '已启用' : '已停用' }}</span>
+          </div>
           <div class="app-card-desc small muted">{{ kb.description || '暂无描述' }}</div>
           <div class="app-actions" @click.stop>
-            <button class="btn btn-primary btn-sm" @click="openDetail(kb.id)">进入</button>
-            <button class="btn btn-ghost btn-sm" @click="removeKb(kb)">删除</button>
+            <button class="btn btn-primary btn-sm" @click="openDetail(kb.id)">编辑</button>
           </div>
         </div>
       </div>
@@ -357,13 +409,28 @@ onMounted(loadKbs);
         <div>
           <div class="row" style="gap: 8px; align-items: center">
             <button class="btn btn-ghost btn-sm" @click="goToList()">← 返回列表</button>
-            <h1 style="margin: 0">📚 {{ activeKb?.name || '知识库详情' }}</h1>
+            <h1 style="margin: 0">
+              📚 {{ activeKb?.name || '知识库详情' }}
+              <span
+                v-if="activeKb"
+                class="badge kb-state-badge"
+                :style="activeKb.is_enabled
+                  ? { background: '#dcfce7', color: '#15803d' }
+                  : { background: '#f3f4f6', color: '#6b7280' }"
+              >{{ activeKb.is_enabled ? '已启用' : '已停用' }}</span>
+            </h1>
           </div>
           <p class="muted small" style="margin-top: 4px">{{ activeKb?.description || '暂无描述' }}</p>
         </div>
-        <button class="btn btn-primary" @click="debugExpanded = !debugExpanded">
-          {{ debugExpanded ? '收起调试' : '召回调试' }}
-        </button>
+        <div class="row" style="gap: 8px">
+          <button v-if="activeKb" class="btn btn-outline" @click="toggleKb(activeKb)">
+            {{ activeKb.is_enabled ? '停用' : '启用' }}
+          </button>
+          <button v-if="activeKb" class="btn btn-outline" style="color: #b91c1c" @click="removeKb(activeKb)">删除</button>
+          <button class="btn btn-primary" @click="debugExpanded = !debugExpanded">
+            {{ debugExpanded ? '收起调试' : '召回调试' }}
+          </button>
+        </div>
       </div>
 
       <div class="kb-detail-layout">
@@ -389,7 +456,12 @@ onMounted(loadKbs);
               <button class="btn btn-primary btn-sm" @click="showImport = true">+ 导入文档</button>
             </div>
             <div v-if="documents.length === 0" class="empty small">暂无文档，导入开始第一个吧</div>
-            <div v-for="doc in documents" :key="String(doc.id)" style="border-bottom: 1px solid var(--border); padding: 14px 0">
+            <div
+              v-for="doc in documents"
+              :key="String(doc.id)"
+              :class="{ 'kb-disabled': doc.is_enabled === false }"
+              style="border-bottom: 1px solid var(--border); padding: 14px 0"
+            >
               <div class="between">
                 <div style="flex: 1">
                   <div class="row" style="gap: 10px; align-items: center">
@@ -398,6 +470,12 @@ onMounted(loadKbs);
                       class="badge"
                       :style="{ background: statusBadge(String(doc.status)).bg, color: statusBadge(String(doc.status)).color }"
                     >{{ statusBadge(String(doc.status)).label }}</span>
+                    <span
+                      class="badge"
+                      :style="doc.is_enabled === false
+                        ? { background: '#f3f4f6', color: '#6b7280' }
+                        : { background: '#dcfce7', color: '#15803d' }"
+                    >{{ doc.is_enabled === false ? '已停用' : '已启用' }}</span>
                   </div>
                   <div class="small muted" style="margin-top: 4px">
                     {{ doc.format }} · {{ doc.chunk_count || 0 }} 分块 · {{ doc.size ? (Number(doc.size) / 1024).toFixed(1) + ' KB' : '' }}
@@ -407,8 +485,14 @@ onMounted(loadKbs);
                   </div>
                 </div>
                 <div class="row" style="gap: 6px">
+                  <button
+                    class="btn btn-ghost btn-sm"
+                    :style="doc.is_enabled === false ? 'color:#15803d' : ''"
+                    @click="toggleDocument(doc)"
+                  >{{ doc.is_enabled === false ? '启用' : '停用' }}</button>
                   <button class="btn btn-ghost btn-sm" @click="openRename(doc)">重命名</button>
                   <button class="btn btn-ghost btn-sm" @click="previewChunks(String(doc.id))">分块</button>
+                  <button class="btn btn-ghost btn-sm" @click="openJobHistory(doc)">索引记录</button>
                   <button class="btn btn-ghost btn-sm" @click="reindexDocument(String(doc.id))">重建</button>
                   <button class="btn btn-ghost btn-sm" style="color:#b91c1c" @click="deleteDocument(doc)">删除</button>
                 </div>
@@ -464,13 +548,6 @@ onMounted(loadKbs);
             <button class="btn btn-primary" style="margin-top: 16px" @click="saveSettings">保存设置</button>
           </div>
 
-          <div v-if="jobs.length" class="card mt-16">
-            <div class="card-title">索引任务</div>
-            <div v-for="job in jobs" :key="String(job.id)" class="kv-row">
-              <span>{{ job.action }} · {{ job.preset }}</span>
-              <span class="badge">{{ job.status }}</span>
-            </div>
-          </div>
         </template>
 
         <!-- === 导入文档弹窗 === -->
@@ -592,10 +669,69 @@ onMounted(loadKbs);
         <div class="small" style="white-space: pre-wrap">{{ chunk.text }}</div>
       </div>
     </BaseModal>
+
+    <!-- === 索引记录弹窗 === -->
+    <BaseModal
+      v-if="showJobHistory && jobHistoryDoc"
+      :title="`索引记录 · ${String(jobHistoryDoc.name)}`"
+      wide
+      hide-footer
+      @close="showJobHistory = false"
+    >
+      <div class="small muted mb-16">{{ getJobsForDoc(String(jobHistoryDoc.id)).length }} 次执行</div>
+      <div v-if="!getJobsForDoc(String(jobHistoryDoc.id)).length" class="small muted">
+        暂无索引记录（每次「导入并索引」会生成一条执行流水）
+      </div>
+      <div v-for="job in getJobsForDoc(String(jobHistoryDoc.id))" :key="String(job.id)" class="kv-row" style="align-items: flex-start">
+        <div style="flex: 1">
+          <div>
+            {{ job.action }} · {{ job.preset }}
+            <span v-if="job.created_at" class="small muted" style="margin-left: 8px">{{ String(job.created_at).slice(0, 19).replace('T', ' ') }}</span>
+          </div>
+          <div v-if="String(job.status) === 'failed' && job.error" class="small" style="color:#b91c1c; margin-top: 4px">
+            {{ job.error }}
+          </div>
+        </div>
+        <span class="badge">{{ job.status }}</span>
+      </div>
+    </BaseModal>
   </div>
 </template>
 
 <style scoped>
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid #e5e7eb;
+}
+.tab {
+  padding: 10px 18px;
+  font-size: 14px;
+  font-weight: 500;
+  color: #6b7280;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+.tab:hover {
+  color: #111827;
+}
+.tab.active {
+  color: #2563eb;
+  border-bottom-color: #2563eb;
+}
+
+.kb-state-badge {
+  margin-left: 8px;
+  vertical-align: middle;
+  font-weight: 400;
+}
+.app-card.kb-disabled {
+  opacity: 0.65;
+}
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);

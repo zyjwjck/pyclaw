@@ -96,16 +96,11 @@ def _llm_classify(
     and chooses the best fit (single) or all applicable classes (multi).
     """
     try:
-        from src.engine.llm_caller import _get_llm_client  # noqa: F401
+        from src.engine.llm_caller import resolve_support_model
 
-        api_key = os.getenv("LLM_API_KEY", "")
-        if not api_key:
+        client, model, _model_id = resolve_support_model(state)
+        if client is None:
             return None
-
-        from openai import OpenAI
-
-        base_url = os.getenv("LLM_BASE_URL", DEFAULT_BASE_URL)
-        model = os.getenv("LLM_MODEL", DEFAULT_MODEL)
 
         lines = []
         for s in scenes:
@@ -141,7 +136,6 @@ def _llm_classify(
             f"Respond with JSON only: {response_format}"
         )
 
-        client = OpenAI(base_url=base_url, api_key=api_key)
         response = client.chat.completions.create(
             model=model,
             messages=[{"role": "user", "content": prompt}],

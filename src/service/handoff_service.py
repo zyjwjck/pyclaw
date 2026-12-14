@@ -51,6 +51,36 @@ def enqueue_handoff(
     return {"id": record.id, "status": record.status, "queue": record}
 
 
+def get_active_queue_for_session(
+    session: Session,
+    bot_id: str,
+    user_id: str,
+    session_id: str,
+) -> tuple[HandoffQueueModel | None, HandoffQueueModel | None]:
+    """Return (active queue, just-expired queue) for one conversation.
+
+    Pending expiry is lazy. Assigned conversations are deliberately not expired
+    by the pending queue timeout.
+    """
+    item = (
+        session.query(HandoffQueueModel)
+        .filter(
+            HandoffQueueModel.bot_id == bot_id,
+            HandoffQueueModel.user_id == user_id,
+            HandoffQueueModel.session_id == session_id,
+            HandoffQueueModel.status.in_(("pending", "assigned")),
+        )
+        .order_by(HandoffQueueModel.created_at.desc())
+        .first()
+    )
+    if item and item.status == "pending" and item.expires_at and item.expires_at < datetime.utcnow():
+        item.status = "expired"
+        item.resolved_at = datetime.utcnow()
+        session.commit()
+        return None, item
+    return item, None
+
+
 def list_queue(session: Session, bot_id: str | None, workspace_id: str, status: str | None = None) -> list[dict]:
     q = session.query(HandoffQueueModel).filter_by(workspace_id=workspace_id)
     if bot_id:

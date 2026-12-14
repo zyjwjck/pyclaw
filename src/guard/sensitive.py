@@ -6,14 +6,47 @@ from src.engine.state import WorkflowState
 from src.storage.models import get_db_session, ChatbotModel
 
 
+def _resolve_collection_words(session, workspace_id: str, collection_ids: list[str]) -> list[str]:
+    """Resolve referenced sensitive word collections into a flat word list."""
+    if not collection_ids:
+        return []
+    from src.storage.models import SensitiveWordCollectionModel
+    rows = (
+        session.query(SensitiveWordCollectionModel)
+        .filter(
+            SensitiveWordCollectionModel.workspace_id == workspace_id,
+            SensitiveWordCollectionModel.id.in_(collection_ids),
+        )
+        .all()
+    )
+    words: list[str] = []
+    for row in rows:
+        for w in row.words or []:
+            w = str(w).strip()
+            if w and w not in words:
+                words.append(w)
+    return words
+
+
 def _get_words(chatbot_id: str | None) -> list[str]:
-    """Get sensitive words for a chatbot (from config) or global defaults."""
+    """Get sensitive words: global defaults + referenced collections + bot override."""
     if chatbot_id:
         session = next(get_db_session())
         try:
             bot = session.query(ChatbotModel).filter_by(id=chatbot_id).first()
             if bot and bot.config:
-                return bot.config.get("sensitive_words", [])
+                words: list[str] = []
+                for w in _resolve_collection_words(
+                    session, bot.workspace_id, bot.config.get("sensitive_word_collection_ids") or []
+                ):
+                    if w not in words:
+                        words.append(w)
+                for w in bot.config.get("sensitive_words", []):
+                    w = str(w).strip()
+                    if w and w not in words:
+                        words.append(w)
+                if words:
+                    return words
         finally:
             session.close()
     return ["暴力", "色情", "赌博", "毒品"]  # global defaults

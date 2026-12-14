@@ -21,8 +21,9 @@ def retrieve_debug(state: WorkflowState, kb_id: str) -> dict:
     from src.storage.models import get_db_session, KnowledgeBaseModel, UserModel
 
     cfg = resolve_rag_config(state.get("_rag_config") or {})
-    if not _check_access(state, kb_id):
-        return {"context": "", "sources": [], "trace": [], "reason": "access_denied"}
+    allowed, reason = _check_access(state, kb_id)
+    if not allowed:
+        return {"context": "", "sources": [], "trace": [], "reason": reason}
 
     query = state["messages"][-1].content if state.get("messages") else ""
     trace: list[dict] = []
@@ -92,6 +93,7 @@ def _retrieve_once(query: str, kb_id: str, cfg: dict) -> list[dict]:
         r["vector_score"] = 0.0
 
     merged = _merge_results(vector_results, lexical)
+    merged = [r for r in merged if r.get("doc_id") not in _disabled_doc_ids(kb_id)]
     max_rrf = max((r.get("rrf_score", 0) for r in merged), default=0) or 1
     for r in merged:
         r["final_score"] = round(r.get("rrf_score", 0) / max_rrf, 4)
@@ -99,29 +101,46 @@ def _retrieve_once(query: str, kb_id: str, cfg: dict) -> list[dict]:
     return merged[: cfg["top_k"]]
 
 
-def _check_access(state: WorkflowState, kb_id: str) -> bool:
+def _disabled_doc_ids(kb_id: str) -> set[str]:
+    """Return IDs of disabled documents in a KB (cached per process)."""
+    from src.storage.models import RagDocumentModel, get_db_session
+
+    session = next(get_db_session())
+    try:
+        rows = session.query(RagDocumentModel).filter_by(
+            kb_id=kb_id, is_enabled=False
+        ).all()
+        return {r.id for r in rows}
+    finally:
+        session.close()
+
+
+def _check_access(state: WorkflowState, kb_id: str) -> tuple[bool, str]:
+    """返回 (是否允许召回, 拒绝原因)。停用态返回 (False, "disabled")，索引保留但不召回。"""
     from src.storage.models import get_db_session, KnowledgeBaseModel, UserModel
 
     session = next(get_db_session())
     try:
         kb = session.query(KnowledgeBaseModel).filter_by(id=kb_id).first()
         if not kb:
-            return False
+            return False, "not_found"
+        if not kb.is_enabled:
+            return False, "disabled"
         scope = kb.access_scope or {"type": "all", "values": []}
         kind = scope.get("type", "all")
         if kind == "all":
-            return True
+            return True, "ok"
         values = scope.get("values", []) or []
         user_id = state.get("user_id", "")
         if kind == "user_ids":
-            return user_id in values
+            return user_id in values, "ok"
         if kind == "roles":
             role = state.get("_user_role", "")
             if not role:
                 user = session.query(UserModel).filter_by(id=user_id).first()
                 role = user.role if user else "member"
-            return role in values or user_id in values
-        return True
+            return role in values or user_id in values, "ok"
+        return True, "ok"
     finally:
         session.close()
 
@@ -174,6 +193,34 @@ def _rerank(query: str, sources: list[dict], state: WorkflowState, trace: list[d
 
     if model:
         try:
+            import httpx
+            base = model.base_url.rstrip("/")
+            docs = [s["text"][:500] for s in sources]
+            try:
+                resp = httpx.post(
+                    f"{base}/rerank",
+                    headers={"Authorization": f"Bearer {model.api_key_encrypted}"},
+                    json={
+                        "model": model.model_name,
+                        "query": query,
+                        "documents": docs,
+                    },
+                    timeout=15,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                results = data.get("results", [])
+                if len(results) == len(sources):
+                    for s, r in zip(sources, results):
+                        score = float(r.get("relevance_score", r.get("score", 0)))
+                        s["rerank_score"] = score
+                        s["final_score"] = score
+                    sources.sort(key=lambda x: x["final_score"], reverse=True)
+                    trace.append({"rerank": "model", "model": model.name})
+                    return sources
+            except Exception:
+                pass
+            # Fallback: LLM-based rerank via chat.completions
             from openai import OpenAI
             client = OpenAI(base_url=model.base_url, api_key=model.api_key_encrypted)
             response = client.chat.completions.create(

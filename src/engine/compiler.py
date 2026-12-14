@@ -1,6 +1,7 @@
 """Graph compiler: compile chatbot config into a dedicated LangGraph StateGraph."""
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime
 from typing import Any
@@ -133,14 +134,28 @@ def _save_graph_snapshot(
 _graph_cache: dict[str, Any] = {}
 
 
+def invalidate_graph_cache(bot_id: str | None = None) -> None:
+    if bot_id is None:
+        _graph_cache.clear()
+        return
+    prefixes = (f"{bot_id}:", f"trial_{bot_id}:")
+    for key in list(_graph_cache):
+        if str(key).startswith(prefixes):
+            _graph_cache.pop(key, None)
+
+
+def _content_fingerprint(value: Any) -> str:
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
+
+
 def get_or_compile_graph(bot_id: str, config_version: int, bot_config: dict,
                           llm_models: dict, scene_list: list[dict],
                           version_id: str | None = None) -> Any:
-    cache_key = (
-        f"{bot_id}:{version_id or config_version}"
-        f":{resolve_intent_recognition_mode(bot_config)}"
-        f":{bot_config.get('aggregation_mode', '')}"
-    )
+    fingerprint = _content_fingerprint({
+        "config": bot_config, "models": llm_models, "scenes": scene_list,
+    })
+    cache_key = f"{bot_id}:{version_id or config_version}:{fingerprint}"
     if cache_key in _graph_cache:
         return _graph_cache[cache_key]
     graph = compile_graph(bot_config, llm_models, scene_list)

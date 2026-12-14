@@ -88,20 +88,6 @@ async function runTests(): Promise<void> {
   }
 }
 
-async function rollback(versionId: string): Promise<void> {
-  if (!await askConfirm('确认回滚到该版本？', '版本回滚')) return;
-  try {
-    await api(`/api/chatbots/${botId.value}/rollback`, {
-      method: 'POST',
-      body: { version_id: versionId },
-    });
-    showToast('回滚成功', 'success');
-    await load();
-  } catch (error) {
-    showToast(error instanceof Error ? error.message : '回滚失败', 'error');
-  }
-}
-
 async function generateKey(): Promise<void> {
   try {
     const result = await api<{ key: string }>(`/api/chatbots/${botId.value}/api-keys`, {
@@ -201,7 +187,7 @@ onMounted(load);
     <div class="page-header">
       <button class="btn btn-outline btn-sm mb-16" @click="router.push('/apps')">← 返回列表</button>
       <h1>发布管理</h1>
-      <p>发布渠道、版本回滚、AB 实验与线上体验</p>
+      <p>发布渠道、AB 实验与线上体验（版本管理已移至编辑器顶部）</p>
     </div>
 
     <div v-if="loading" class="card">加载中...</div>
@@ -255,21 +241,6 @@ onMounted(load);
                 <button class="btn btn-ghost btn-sm" @click="revokeKey(key.id)">撤销</button>
               </span>
             </div>
-          </div>
-
-          <div class="card mb-16">
-            <div class="card-title">版本与回滚</div>
-            <table class="table">
-              <thead><tr><th>版本</th><th>说明</th><th>创建时间</th><th></th></tr></thead>
-              <tbody>
-                <tr v-for="version in versions" :key="version.id">
-                  <td>v{{ version.version_no }}</td>
-                  <td>{{ version.change_note }}</td>
-                  <td class="small muted">{{ version.created_at }}</td>
-                  <td><button class="btn btn-outline btn-sm" @click="rollback(version.id)">回滚</button></td>
-                </tr>
-              </tbody>
-            </table>
           </div>
 
           <div class="card">

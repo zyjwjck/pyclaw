@@ -68,6 +68,11 @@ def reindex_document(kb_id: str, doc_id: str, preset: str) -> dict:
         if not doc:
             return {"status": "error", "error": "Document not found"}
         file_path = doc.file_path
+        job_id = uuid.uuid4().hex
+        session.add(RagIndexJobModel(
+            id=job_id, kb_id=kb_id, workspace_id=doc.workspace_id,
+            doc_id=doc_id, action="reindex", status="queued", preset=preset,
+        ))
         doc.status = "queued"
         session.commit()
     finally:
@@ -83,7 +88,7 @@ def reindex_document(kb_id: str, doc_id: str, preset: str) -> dict:
         get_bm25_index(kb_id).remove_doc(doc_id)
     except Exception:
         pass
-    return import_document(kb_id, file_path, preset=preset, doc_id=doc_id)
+    return import_document(kb_id, file_path, preset=preset, doc_id=doc_id, job_id=job_id)
 
 
 def list_documents(kb_id: str) -> list[dict]:
@@ -94,6 +99,7 @@ def list_documents(kb_id: str) -> list[dict]:
             {
                 "id": d.id, "name": d.name, "format": d.format, "size": d.size,
                 "status": d.status, "chunk_count": d.chunk_count, "preset": d.preset,
+                "is_enabled": bool(d.is_enabled),
                 "error": d.error, "created_at": str(d.created_at),
             }
             for d in rows

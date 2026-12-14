@@ -62,7 +62,7 @@ class TestNoCodeConfiguration:
         assert len(data["templates"]) >= 4
         assert data["wizard_steps"] == ["bot", "intents", "tasks", "result"]
         assert data["max_intents"] == 10
-        assert data["task_types"] == ["chat", "rag"]
+        assert data["task_types"] == ["chat", "rag", "agent_rag"]
         assert len(data["app_templates"]) >= 4
 
     def test_app_template_creates_bot_with_intents(self, client):
@@ -74,7 +74,7 @@ class TestNoCodeConfiguration:
         bot_id = resp.json()["id"]
         scenes = client.get(f"/api/chatbots/{bot_id}/scenes").json()
         assert len(scenes) == len(template["scenes"])
-        assert scenes[0]["task_type"] in ("chat", "rag")
+        assert scenes[0]["task_type"] in ("chat", "rag", "agent_rag")
 
 
 class TestToolsAndMCP:
@@ -106,20 +106,40 @@ class TestToolsAndMCP:
 
 
 class TestVersioning:
-    def test_save_publish_compare_rollback(self, client):
+    def test_manual_archive_compare_rollback(self, client):
         _register(client, "version")
         bot = _bot(client, config={"rag_preset": "standard"})
         client.put(f"/api/chatbots/{bot['id']}", json={
             "config": {"rag_preset": "deep", "suggestion_enabled": True}
         })
 
+        # 保存草稿不再自动产生版本
         versions = client.get(f"/api/chatbots/{bot['id']}/versions").json()
-        assert len(versions) >= 2
-        assert versions[0]["config"]["rag_preset"] == "deep"
+        assert versions == []
+
+        first = client.post(
+            f"/api/chatbots/{bot['id']}/versions/archive",
+            json={"change_note": "deep config"},
+        ).json()
+        assert first["duplicate"] is False and first["version_no"] == 1
+        dup = client.post(
+            f"/api/chatbots/{bot['id']}/versions/archive",
+            json={"change_note": "same again"},
+        ).json()
+        assert dup["duplicate"] is True and dup["duplicate_no"] == 1
+
+        client.put(f"/api/chatbots/{bot['id']}", json={"config": {"rag_preset": "fast"}})
+        second = client.post(
+            f"/api/chatbots/{bot['id']}/versions/archive",
+            json={"change_note": "fast config"},
+        ).json()
+        versions = client.get(f"/api/chatbots/{bot['id']}/versions").json()
+        assert len(versions) == 2
+        assert versions[0]["config"]["rag_preset"] == "fast"
 
         compare = client.get(
             f"/api/chatbots/{bot['id']}/versions/compare",
-            params={"a": versions[0]["id"], "b": versions[1]["id"]},
+            params={"a": second["id"], "b": first["id"]},
         ).json()
         assert compare["config_changed"]
 
@@ -127,9 +147,28 @@ class TestVersioning:
         assert published.status_code == 200, published.text
         rollback = client.post(
             f"/api/chatbots/{bot['id']}/rollback",
-            params={"version_id": versions[1]["id"]},
+            params={"version_id": first["id"]},
         )
         assert rollback.status_code == 200, rollback.text
+
+    def test_version_edit_and_delete(self, client):
+        _register(client, "veredit")
+        bot = _bot(client, config={"rag_preset": "standard"})
+        archived = client.post(
+            f"/api/chatbots/{bot['id']}/versions/archive", json={"change_note": "v1"}
+        ).json()
+        vid = archived["id"]
+        edited = client.put(
+            f"/api/chatbots/{bot['id']}/versions/{vid}",
+            json={"change_note": "edited note", "config": {"rag_preset": "deep"}},
+        )
+        assert edited.status_code == 200, edited.text
+        versions = client.get(f"/api/chatbots/{bot['id']}/versions").json()
+        assert versions[0]["change_note"] == "edited note"
+        assert versions[0]["config"]["rag_preset"] == "deep"
+        deleted = client.delete(f"/api/chatbots/{bot['id']}/versions/{vid}")
+        assert deleted.status_code == 200, deleted.text
+        assert client.get(f"/api/chatbots/{bot['id']}/versions").json() == []
 
     def test_publish_requires_scene(self, client):
         _register(client, "gate")
@@ -142,6 +181,8 @@ class TestABTesting:
     def test_deterministic_split(self, client):
         _register(client, "ab")
         bot = _bot(client)
+        client.post(f"/api/chatbots/{bot['id']}/versions/archive", json={"change_note": "A"})
+        client.put(f"/api/chatbots/{bot['id']}", json={"config": {"rag_preset": "fast"}})
         client.post(f"/api/publish/{bot['id']}")
         versions = client.get(f"/api/chatbots/{bot['id']}/versions").json()
         exp = client.post(f"/api/chatbots/{bot['id']}/ab-tests", json={
@@ -207,10 +248,12 @@ class TestRAGOperations:
         kb = client.post("/api/knowledge-bases", json={"name": "docs"}).json()
         resp = client.post(
             f"/api/knowledge-bases/{kb['id']}/import?preset=standard",
-            files={"file": ("faq.txt", b"hello world", "text/plain")},
+            files=[("files", ("faq.txt", b"hello world", "text/plain"))],
         )
-        # Without an embedding key the import fails and must surface as 400.
-        assert resp.status_code == 400, resp.text
+        # Batch import returns 200 with per-file results; without an embedding
+        # key this file fails but the document record is still created.
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["fail_count"] == 1
         docs = client.get(f"/api/rag-documents/{kb['id']}").json()["documents"]
         assert len(docs) == 1
         assert docs[0]["name"] == "faq.txt"
@@ -221,20 +264,22 @@ class TestRAGOperations:
         kb = client.post("/api/knowledge-bases", json={"name": "fmt"}).json()
         resp = client.post(
             f"/api/knowledge-bases/{kb['id']}/import",
-            files={"file": ("bad.exe", b"MZ", "application/octet-stream")},
+            files=[("files", ("bad.exe", b"MZ", "application/octet-stream"))],
         )
-        assert resp.status_code == 400
+        assert resp.status_code == 200
+        assert resp.json()["fail_count"] == 1
+        assert "Unsupported" in resp.json()["results"][0]["error"]
 
     def test_delete_document_cleans_indexes(self, client):
         _register(client, "ragdel")
         kb = client.post("/api/knowledge-bases", json={"name": "del"}).json()
         client.post(
             f"/api/knowledge-bases/{kb['id']}/import",
-            files={"file": ("a.txt", b"user refund policy", "text/plain")},
+            files=[("files", ("a.txt", b"user refund policy", "text/plain"))],
         )
         client.post(
             f"/api/knowledge-bases/{kb['id']}/import",
-            files={"file": ("b.txt", b"shipping time three days", "text/plain")},
+            files=[("files", ("b.txt", b"shipping time three days", "text/plain"))],
         )
         docs = client.get(f"/api/rag-documents/{kb['id']}").json()["documents"]
         assert len(docs) == 2
@@ -242,6 +287,23 @@ class TestRAGOperations:
         assert resp.status_code == 200
         remaining = client.get(f"/api/rag-documents/{kb['id']}").json()["documents"]
         assert len(remaining) == 1
+
+    def test_toggle_document_enabled(self, client):
+        _register(client, "ragtoggle")
+        kb = client.post("/api/knowledge-bases", json={"name": "toggle"}).json()
+        client.post(
+            f"/api/knowledge-bases/{kb['id']}/import",
+            files=[("files", ("a.txt", b"user refund policy", "text/plain"))],
+        )
+        doc = client.get(f"/api/rag-documents/{kb['id']}").json()["documents"][0]
+        assert doc["is_enabled"] is True
+        resp = client.post(f"/api/rag-documents/{doc['id']}/toggle")
+        assert resp.status_code == 200
+        assert resp.json()["is_enabled"] is False
+        doc_after = client.get(f"/api/rag-documents/{kb['id']}").json()["documents"][0]
+        assert doc_after["is_enabled"] is False
+        client.post(f"/api/rag-documents/{doc['id']}/toggle")
+        assert client.get(f"/api/rag-documents/{kb['id']}").json()["documents"][0]["is_enabled"] is True
 
     def test_preset_resolution(self):
         from src.rag.presets import resolve_rag_config

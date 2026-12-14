@@ -117,6 +117,7 @@ class KnowledgeBaseModel(Base):
         "chunk_overlap": 50,
         "top_k": 5,
     })
+    is_enabled = Column(Boolean, default=True, nullable=False)  # 停用后索引保留但召回不可用
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -220,7 +221,7 @@ class HandoffQueueModel(Base):
     bot_id = Column(String(32), ForeignKey("chatbots.id", ondelete="CASCADE"), nullable=False)
     workspace_id = Column(String(32), ForeignKey("workspaces.id"), nullable=False)
     user_id = Column(String(200), nullable=False)
-    session_id = Column(String(64), nullable=False)
+    session_id = Column(String(200), nullable=False)
     status = Column(String(20), default="pending")  # pending | assigned | resolved | expired
     priority = Column(Integer, default=0)
     estimated_wait_seconds = Column(Integer, default=60)
@@ -249,9 +250,20 @@ class RagDocumentModel(Base):
     chunk_count = Column(Integer, default=0)
     preset = Column(String(30), default="standard")
     error = Column(Text, nullable=True)
+    is_enabled = Column(Boolean, default=True, nullable=False)  # 停用后索引保留但召回不纳入
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     __table_args__ = (Index("ix_rag_documents_kb", "kb_id", "status"),)
+
+
+class SensitiveWordCollectionModel(Base):
+    __tablename__ = "sensitive_word_collections"
+    id = Column(String(32), primary_key=True, default=_uuid)
+    workspace_id = Column(String(32), ForeignKey("workspaces.id"), nullable=False)
+    name = Column(String(100), nullable=False)
+    words = Column(JSON, default=list)  # list[str], managed in workspace settings
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class RagIndexJobModel(Base):
@@ -299,10 +311,13 @@ class TestCaseModel(Base):
 
 class SessionModel(Base):
     __tablename__ = "sessions"
-    id = Column(String(64), primary_key=True)
+    id = Column(String(512), primary_key=True)
     user_id = Column(String(200), nullable=False)
-    session_id = Column(String(200), nullable=False)
+    session_id = Column(Text, nullable=False)
     chatbot_id = Column(String(32), ForeignKey("chatbots.id"), nullable=False)
+    user_turn_count = Column(Integer, default=0, nullable=False)
+    last_extracted_turn = Column(Integer, default=0, nullable=False)
+    channel = Column(String(20), default="web", nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     __table_args__ = (Index("ix_sessions_user_bot", "user_id", "chatbot_id"),)
 
@@ -310,11 +325,19 @@ class SessionModel(Base):
 class MessageModel(Base):
     __tablename__ = "messages"
     id = Column(String(32), primary_key=True, default=_uuid)
-    session_key = Column(String(64), ForeignKey("sessions.id"), nullable=False)
+    public_id = Column(String(32), unique=True, default=_uuid, nullable=False)
+    bot_id = Column(String(32), nullable=True, index=True)
+    session_key = Column(String(512), ForeignKey("sessions.id"), nullable=False)
     role = Column(String(20), nullable=False)
+    sender_type = Column(String(20), default="user", nullable=False)  # user | bot | agent | system
+    sender_id = Column(String(200), nullable=True)
+    channel = Column(String(20), default="web", nullable=False)
+    request_id = Column(String(32), nullable=True, index=True)
     content = Column(Text, nullable=False)
     matched_scene_id = Column(String(32), nullable=True)
+    memory_eligible = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
+    __table_args__ = (Index("ix_messages_session_created", "session_key", "created_at"),)
 
 
 class LongTermMemoryModel(Base):
@@ -323,7 +346,13 @@ class LongTermMemoryModel(Base):
     user_id = Column(String(200), nullable=False, index=True)
     chatbot_id = Column(String(32), nullable=False)
     content = Column(Text, nullable=False)
+    fingerprint = Column(String(64), nullable=True)
+    source_request_id = Column(String(32), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+    __table_args__ = (
+        Index("ix_long_term_memory_user_bot", "user_id", "chatbot_id"),
+        Index("uq_long_term_memory_fingerprint", "user_id", "chatbot_id", "fingerprint", unique=True),
+    )
 
 
 class FeedbackModel(Base):
@@ -331,7 +360,7 @@ class FeedbackModel(Base):
     id = Column(String(32), primary_key=True, default=_uuid)
     message_id = Column(String(32), nullable=False, index=True)
     user_id = Column(String(200), nullable=False)
-    session_key = Column(String(64), nullable=False)
+    session_key = Column(String(512), nullable=False)
     rating = Column(Integer, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -342,7 +371,7 @@ class EventModel(Base):
     request_id = Column(String(32), nullable=True, index=True)
     chatbot_id = Column(String(32), nullable=True)
     user_id = Column(String(200), nullable=True)
-    session_id = Column(String(64), nullable=True)
+    session_id = Column(String(512), nullable=True)
     event_type = Column(String(50), nullable=False)
     detail = Column(JSON, default=dict)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
@@ -355,7 +384,7 @@ class RequestLogModel(Base):
     request_id = Column(String(32), unique=True, nullable=False)
     chatbot_id = Column(String(32), nullable=False)
     user_id = Column(String(200), nullable=False)
-    session_id = Column(String(64), nullable=False)
+    session_id = Column(String(512), nullable=False)
     matched_scene_id = Column(String(32), nullable=True)
     status = Column(String(30), nullable=False)
     latency_ms = Column(Integer, default=0)
@@ -413,6 +442,54 @@ def _ensure_runtime_columns(engine):
             if name not in existing:
                 with engine.begin() as conn:
                     conn.execute(text(f"ALTER TABLE request_logs ADD COLUMN {name} {ddl}"))
+
+    if "sessions" in tables:
+        existing = {c["name"] for c in inspector.get_columns("sessions")}
+        for name, ddl in {
+            "user_turn_count": "INTEGER NOT NULL DEFAULT 0",
+            "last_extracted_turn": "INTEGER NOT NULL DEFAULT 0",
+            "channel": "VARCHAR(20) NOT NULL DEFAULT 'web'",
+        }.items():
+            if name not in existing:
+                with engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE sessions ADD COLUMN {name} {ddl}"))
+
+    if "messages" in tables:
+        existing = {c["name"] for c in inspector.get_columns("messages")}
+        for name, ddl in {
+            "public_id": "VARCHAR(32)",
+            "bot_id": "VARCHAR(32)",
+            "sender_type": "VARCHAR(20) NOT NULL DEFAULT 'user'",
+            "sender_id": "VARCHAR(200)",
+            "channel": "VARCHAR(20) NOT NULL DEFAULT 'web'",
+            "request_id": "VARCHAR(32)",
+            "memory_eligible": "BOOLEAN NOT NULL DEFAULT 1",
+        }.items():
+            if name not in existing:
+                with engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE messages ADD COLUMN {name} {ddl}"))
+
+    if "long_term_memory" in tables:
+        existing = {c["name"] for c in inspector.get_columns("long_term_memory")}
+        for name, ddl in {
+            "fingerprint": "VARCHAR(64)",
+            "source_request_id": "VARCHAR(32)",
+        }.items():
+            if name not in existing:
+                with engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE long_term_memory ADD COLUMN {name} {ddl}"))
+
+    if "knowledge_bases" in tables:
+        existing = {c["name"] for c in inspector.get_columns("knowledge_bases")}
+        if "is_enabled" not in existing:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE knowledge_bases ADD COLUMN is_enabled BOOLEAN DEFAULT 1"))
+
+    if "rag_documents" in tables:
+        existing = {c["name"] for c in inspector.get_columns("rag_documents")}
+        if "is_enabled" not in existing:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE rag_documents ADD COLUMN is_enabled BOOLEAN DEFAULT 1"))
 
 
 def init_db():

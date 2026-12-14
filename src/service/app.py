@@ -13,10 +13,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel as PydanticModel, field_validator
 
 from src.config.settings import DEMO_DIR, resolve_intent_recognition_mode
-from src.engine.compiler import get_or_compile_graph
+from src.engine.compiler import get_or_compile_graph, invalidate_graph_cache
 from src.engine.state import WorkflowState
 from src.logging.structured import log_event, log_request
-from src.memory.short_term import save_message
+from src.memory.short_term import (
+    add_message, ensure_session, legacy_session_key, session_key,
+)
 from src.rag.presets import RAG_PRESETS, resolve_rag_config
 from src.service.analytics import (
     export_csv, get_bot_list_for_user, get_dashboard, get_event_breakdown,
@@ -31,25 +33,29 @@ from src.service.auth import (
 from src.service.configuration import (
     WIZARD_STEPS, MAX_INTENTS_PER_BOT, TASK_TYPES,
     get_template, list_templates, get_app_template, list_app_templates,
+    normalize_runtime_config, validate_runtime_config,
 )
 from src.service.handoff_service import (
-    expire_stale, list_queue, resolve_queue_item, serialize_queue, take_queue_item,
+    expire_stale, get_active_queue_for_session, list_queue, resolve_queue_item,
+    serialize_queue, take_queue_item,
 )
 from src.service.publish import (
-    _generate_slug, generate_api_key, get_published_by_slug, list_api_keys,
-    revoke_api_key,
+    _generate_slug, _is_ascii_slug, generate_api_key, get_published_by_id,
+    get_published_by_slug, list_api_keys, revoke_api_key,
 )
 from src.service.release_resolver import resolve_runtime_version
 from src.service.versioning import (
-    compare_versions, create_version, list_versions, publish_version,
-    rollback_version, serialize_scenes, validate_config,
+    archive_version, compare_versions, create_version, delete_version_record,
+    find_duplicate_version, list_versions, publish_version, rollback_version,
+    serialize_scenes, update_version_record, validate_config,
 )
 from src.storage.models import (
     AbExperimentModel, ApiKeyModel, AuditLogModel, BotReleaseModel,
     BotVersionModel, ChatbotModel, EventModel, FeedbackModel,
     HandoffQueueModel, KnowledgeBaseModel, LLMModel, MessageModel,
     RagDocumentModel, RagIndexJobModel, RequestLogModel, SceneModel,
-    MCPServerModel, SceneToolModel, SessionModel, TestCaseModel, ToolModel, UserModel,
+    MCPServerModel, SceneToolModel, SessionModel, SensitiveWordCollectionModel,
+    TestCaseModel, ToolModel, UserModel,
     WorkspaceModel, get_db_session, init_db,
 )
 
@@ -204,6 +210,101 @@ def update_member_role(user_id: str, body: RoleUpdate, user: UserModel = Depends
         session.close()
 
 
+# ---------------- Sensitive word collections ----------------
+
+class CollectionCreate(PydanticModel):
+    name: str
+    words: list[str] = []
+
+
+@app.get("/api/sensitive-word-collections")
+def list_collections(user: UserModel = Depends(require_manager)):
+    session = _session_scope()
+    try:
+        rows = (
+            session.query(SensitiveWordCollectionModel)
+            .filter_by(workspace_id=user.workspace_id)
+            .order_by(SensitiveWordCollectionModel.created_at)
+            .all()
+        )
+        return [
+            {
+                "id": c.id, "name": c.name,
+                "words": c.words or [], "word_count": len(c.words or []),
+                "created_at": str(c.created_at),
+            }
+            for c in rows
+        ]
+    finally:
+        session.close()
+
+
+@app.post("/api/sensitive-word-collections")
+def create_collection(body: CollectionCreate, user: UserModel = Depends(require_manager)):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "集合名称不能为空")
+    words = [w.strip() for w in body.words if w and w.strip()]
+    session = _session_scope()
+    try:
+        collection = SensitiveWordCollectionModel(
+            workspace_id=user.workspace_id, name=name, words=words,
+        )
+        session.add(collection)
+        session.commit()
+        log_audit(user.workspace_id, user.id, "create_collection", "sensitive_word_collection",
+                  collection.id, {"name": name, "word_count": len(words)})
+        return {"id": collection.id, "name": name, "words": words}
+    finally:
+        session.close()
+
+
+@app.put("/api/sensitive-word-collections/{collection_id}")
+def update_collection(collection_id: str, body: CollectionCreate,
+                      user: UserModel = Depends(require_manager)):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "集合名称不能为空")
+    words = [w.strip() for w in body.words if w and w.strip()]
+    session = _session_scope()
+    try:
+        collection = (
+            session.query(SensitiveWordCollectionModel)
+            .filter_by(id=collection_id, workspace_id=user.workspace_id)
+            .first()
+        )
+        if not collection:
+            raise HTTPException(404, "Collection not found")
+        collection.name = name
+        collection.words = words
+        session.commit()
+        log_audit(user.workspace_id, user.id, "update_collection", "sensitive_word_collection",
+                  collection.id, {"name": name, "word_count": len(words)})
+        return {"id": collection.id, "name": name, "words": words}
+    finally:
+        session.close()
+
+
+@app.delete("/api/sensitive-word-collections/{collection_id}")
+def delete_collection(collection_id: str, user: UserModel = Depends(require_manager)):
+    session = _session_scope()
+    try:
+        collection = (
+            session.query(SensitiveWordCollectionModel)
+            .filter_by(id=collection_id, workspace_id=user.workspace_id)
+            .first()
+        )
+        if not collection:
+            raise HTTPException(404, "Collection not found")
+        session.delete(collection)
+        session.commit()
+        log_audit(user.workspace_id, user.id, "delete_collection", "sensitive_word_collection",
+                  collection_id, {})
+        return {"ok": True}
+    finally:
+        session.close()
+
+
 # ---------------- Bot management ----------------
 
 class BotCreate(PydanticModel):
@@ -225,7 +326,8 @@ def list_chatbots(user: UserModel = Depends(require_manager)):
         bots = session.query(ChatbotModel).filter_by(workspace_id=user.workspace_id).all()
         return [{
             "id": b.id, "name": b.name, "description": b.description,
-            "config": b.config, "draft_config": b.draft_config_json,
+            "config": normalize_runtime_config(b.config),
+            "draft_config": normalize_runtime_config(b.draft_config_json),
             "config_version": b.config_version,
             "publish_status": b.publish_status, "slug": b.slug,
             "published_version_id": b.published_version_id,
@@ -240,6 +342,9 @@ def create_chatbot(body: BotCreate, user: UserModel = Depends(require_manager)):
     try:
         if session.query(ChatbotModel).filter_by(workspace_id=user.workspace_id, name=body.name).first():
             raise HTTPException(400, f"Chatbot name '{body.name}' already exists")
+        config_errors = validate_runtime_config(body.config)
+        if config_errors:
+            raise HTTPException(400, "; ".join(config_errors))
         bot = ChatbotModel(
             workspace_id=user.workspace_id, name=body.name,
             description=body.description, config=dict(body.config),
@@ -247,7 +352,6 @@ def create_chatbot(body: BotCreate, user: UserModel = Depends(require_manager)):
         )
         session.add(bot)
         session.flush()
-        create_version(session, bot, user.id, "created", config=dict(body.config))
         session.commit()
         log_audit(user.workspace_id, user.id, "create_bot", "chatbot", bot.id, {"name": bot.name})
         return {"id": bot.id, "name": bot.name}
@@ -262,7 +366,8 @@ def get_chatbot(bot_id: str, user: UserModel = Depends(require_manager)):
         bot = _bot_for_user(session, bot_id, user)
         return {
             "id": bot.id, "name": bot.name, "description": bot.description,
-            "config": bot.config, "draft_config": bot.draft_config_json,
+            "config": normalize_runtime_config(bot.config),
+            "draft_config": normalize_runtime_config(bot.draft_config_json),
             "publish_status": bot.publish_status, "slug": bot.slug,
             "published_version_id": bot.published_version_id,
             "config_version": bot.config_version,
@@ -286,14 +391,10 @@ def update_chatbot(bot_id: str, body: BotUpdate, user: UserModel = Depends(requi
         errors = validate_config(bot.draft_config_json or {}, scenes, session, bot.workspace_id)
         if errors:
             raise HTTPException(400, "; ".join(errors))
-        version = create_version(
-            session, bot, user.id, "draft save",
-            config=dict(bot.draft_config_json or {}), scenes=scenes,
-        )
         session.commit()
-        log_audit(user.workspace_id, user.id, "save_draft", "chatbot", bot.id,
-                  {"version_no": version.version_no})
-        return {"id": bot.id, "config_version": version.version_no}
+        invalidate_graph_cache(bot.id)
+        log_audit(user.workspace_id, user.id, "save_draft", "chatbot", bot.id, {})
+        return {"id": bot.id, "config_version": bot.config_version}
     finally:
         session.close()
 
@@ -341,7 +442,7 @@ def create_scene(bot_id: str, body: SceneCreate, user: UserModel = Depends(requi
         if session.query(SceneModel).filter_by(chatbot_id=bot.id).count() >= MAX_INTENTS_PER_BOT:
             raise HTTPException(400, f"At most {MAX_INTENTS_PER_BOT} intents are allowed")
         if body.task_type not in TASK_TYPES:
-            raise HTTPException(400, "task_type must be 'chat' or 'rag'")
+            raise HTTPException(400, "task_type must be 'chat', 'rag', or 'agent_rag'")
         if session.query(SceneModel).filter_by(chatbot_id=bot.id, name=body.name).first():
             raise HTTPException(400, f"Scene name '{body.name}' already exists")
         if body.llm_model_id and not session.query(LLMModel).filter_by(
@@ -360,11 +461,8 @@ def create_scene(bot_id: str, body: SceneCreate, user: UserModel = Depends(requi
         )
         session.add(scene)
         session.flush()
-        create_version(
-            session, bot, user.id, f"scene added: {body.name}",
-            config=dict(bot.draft_config_json or {}), scenes=serialize_scenes(session, bot.id),
-        )
         session.commit()
+        invalidate_graph_cache(bot.id)
         return {"id": scene.id, "name": scene.name}
     finally:
         session.close()
@@ -399,11 +497,8 @@ def update_scene(scene_id: str, body: SceneUpdate, user: UserModel = Depends(req
         for field, value in updates.items():
             setattr(scene, field, value)
         session.flush()
-        create_version(
-            session, bot, user.id, f"scene updated: {scene.name}",
-            config=dict(bot.draft_config_json or {}), scenes=serialize_scenes(session, bot.id),
-        )
         session.commit()
+        invalidate_graph_cache(bot.id)
         return {"id": scene.id, "name": scene.name}
     finally:
         session.close()
@@ -419,11 +514,8 @@ def delete_scene(scene_id: str, user: UserModel = Depends(require_manager)):
         bot = _bot_for_user(session, scene.chatbot_id, user)
         session.delete(scene)
         session.flush()
-        create_version(
-            session, bot, user.id, f"scene deleted: {scene.name}",
-            config=dict(bot.draft_config_json or {}), scenes=serialize_scenes(session, bot.id),
-        )
         session.commit()
+        invalidate_graph_cache(bot.id)
         return {"ok": True}
     finally:
         session.close()
@@ -536,10 +628,27 @@ def test_model(model_id: str, user: UserModel = Depends(require_manager)):
             if model.model_type == "embedding":
                 client.embeddings.create(input="ping", model=model.model_name)
             elif model.model_type == "rerank":
-                client.chat.completions.create(
-                    model=model.model_name,
-                    messages=[{"role": "user", "content": "ping"}],
-                )
+                import httpx
+                base = model.base_url.rstrip("/")
+                # Try standard /rerank endpoint first (Cohere/Jina format)
+                try:
+                    resp = httpx.post(
+                        f"{base}/rerank",
+                        headers={"Authorization": f"Bearer {model.api_key_encrypted}"},
+                        json={
+                            "model": model.model_name,
+                            "query": "test query",
+                            "documents": ["relevant document", "irrelevant document"],
+                        },
+                        timeout=15,
+                    )
+                    resp.raise_for_status()
+                except Exception:
+                    # Fallback: some providers expose rerank via chat.completions
+                    client.chat.completions.create(
+                        model=model.model_name,
+                        messages=[{"role": "user", "content": "ping"}],
+                    )
             else:
                 client.chat.completions.create(
                     model=model.model_name,
@@ -584,7 +693,7 @@ def list_kbs(user: UserModel = Depends(require_manager)):
     try:
         kbs = session.query(KnowledgeBaseModel).filter_by(workspace_id=user.workspace_id).all()
         return [{"id": k.id, "name": k.name, "description": k.description,
-                 "access_scope": k.access_scope} for k in kbs]
+                 "access_scope": k.access_scope, "is_enabled": bool(k.is_enabled)} for k in kbs]
     finally:
         session.close()
 
@@ -649,11 +758,6 @@ def apply_app_template(template_id: str, name: str | None = None,
             )
             session.add(item)
         session.flush()
-        create_version(
-            session, bot, user.id, f"applied app template: {template['name']}",
-            config=dict(template.get("config") or {}),
-            scenes=serialize_scenes(session, bot.id),
-        )
         session.commit()
         return {"id": bot.id, "name": bot.name}
     finally:
@@ -743,8 +847,41 @@ def update_kb(kb_id: str, body: dict, user: UserModel = Depends(require_manager)
         for field in ("name", "description", "rag_config_json"):
             if field in body and body[field] is not None:
                 setattr(kb, field, body[field])
+        if "is_enabled" in body and body["is_enabled"] is not None:
+            kb.is_enabled = bool(body["is_enabled"])
         session.commit()
-        return {"id": kb.id, "ok": True}
+        return {"id": kb.id, "is_enabled": kb.is_enabled, "ok": True}
+    finally:
+        session.close()
+
+
+@app.post("/api/knowledge-bases/{kb_id}/toggle")
+def toggle_kb(kb_id: str, user: UserModel = Depends(require_manager)):
+    """启用/停用知识库：停用后索引保留但不参与召回，不删除任何数据。"""
+    session = _session_scope()
+    try:
+        kb = session.query(KnowledgeBaseModel).filter_by(id=kb_id, workspace_id=user.workspace_id).first()
+        if not kb:
+            raise HTTPException(404, "Knowledge base not found")
+        kb.is_enabled = not kb.is_enabled
+        session.commit()
+        action = "已启用" if kb.is_enabled else "已停用"
+        return {"id": kb.id, "is_enabled": kb.is_enabled, "msg": action}
+    finally:
+        session.close()
+
+
+@app.post("/api/rag-documents/{doc_id}/toggle")
+def toggle_document(doc_id: str, user: UserModel = Depends(require_manager)):
+    """启用/停用文档：停用后该文档的索引保留但不参与召回。"""
+    session = _session_scope()
+    try:
+        doc = session.query(RagDocumentModel).filter_by(id=doc_id, workspace_id=user.workspace_id).first()
+        if not doc:
+            raise HTTPException(404, "Document not found")
+        doc.is_enabled = not doc.is_enabled
+        session.commit()
+        return {"id": doc.id, "is_enabled": doc.is_enabled}
     finally:
         session.close()
 
@@ -870,8 +1007,67 @@ class ChatRequest(PydanticModel):
 
 def _execute_chat(session, bot: ChatbotModel, config: dict, scenes: list[dict],
                   user_id: str, message: str, session_id: str, user_role: str,
-                  version_id: str | None = None, experiment_id: str | None = None) -> dict:
+                  version_id: str | None = None, experiment_id: str | None = None,
+                  channel: str = "web") -> dict:
     from langchain_core.messages import HumanMessage
+
+    config = normalize_runtime_config(config)
+    request_id = uuid.uuid4().hex
+    memory_eligible = bool(config["short_term_memory_enabled"])
+    sess = ensure_session(session, user_id, session_id, bot.id, channel=channel)
+    user_message = add_message(
+        session, sess, "user", message, sender_type="user", sender_id=user_id,
+        channel=channel, request_id=request_id, memory_eligible=memory_eligible,
+    )
+    session.flush()
+    user_message_id = user_message.public_id
+    session_key_value = sess.id
+
+    active_queue, expired_queue = get_active_queue_for_session(
+        session, bot.id, user_id, session_id
+    )
+    if active_queue or expired_queue:
+        handoff_status = active_queue.status if active_queue else "expired"
+        assistant_message_id = None
+        if active_queue:
+            response = ""
+        else:
+            response = (
+                config["handoff_timeout_message"]
+                or "人工客服暂时无法接入，已结束本次排队。请重新发送消息，由机器人为您处理。"
+            )
+            timeout_message = add_message(
+                session, sess, "assistant", response, sender_type="system",
+                channel=channel, request_id=request_id, memory_eligible=memory_eligible,
+            )
+            assistant_message_id = timeout_message.public_id
+        session.commit()
+        log_request(
+            bot.id, user_id, session_key_value, None, f"handoff_{handoff_status}",
+            0, version_id=version_id, experiment_id=experiment_id, request_id=request_id,
+        )
+        log_event(request_id, bot.id, user_id, session_key_value, "handoff_message_held", {
+            "queue_id": active_queue.id if active_queue else expired_queue.id,
+            "status": handoff_status, "channel": channel,
+        })
+        return {
+            "request_id": request_id,
+            "session_id": session_id,
+            "session_key": session_key_value,
+            "response": response,
+            "user_message_id": user_message_id,
+            "assistant_message_id": assistant_message_id,
+            "channel": channel,
+            "handoff_status": handoff_status,
+            "status": f"handoff_{handoff_status}",
+            "suggestions": [],
+            "events": [],
+            "version_id": version_id,
+            "experiment_id": experiment_id,
+        }
+
+    sess.user_turn_count = int(sess.user_turn_count or 0) + 1
+    session.commit()
 
     normalized_scenes = []
     for scene in scenes:
@@ -880,13 +1076,14 @@ def _execute_chat(session, bot: ChatbotModel, config: dict, scenes: list[dict],
         normalized_scenes.append(item)
     scenes = normalized_scenes
 
-    models = session.query(LLMModel).filter_by(workspace_id=bot.workspace_id).all()
+    models = session.query(LLMModel).filter_by(
+        workspace_id=bot.workspace_id, model_type="llm", enabled=True
+    ).all()
     llm_models = {
         m.id: {"name": m.name, "base_url": m.base_url,
                "model_name": m.model_name, "api_key": m.api_key_encrypted}
         for m in models
     }
-    session_key = f"{user_id}.{session_id}"
     rag_config = resolve_rag_config(config)
     config_version = int(bot.config_version or 1)
     state: WorkflowState = {
@@ -904,6 +1101,8 @@ def _execute_chat(session, bot: ChatbotModel, config: dict, scenes: list[dict],
         "aggregation_mode": config.get("aggregation_mode", "primary_with_supplement"),
         "model_strategy": config.get("model_strategy", "fixed"),
         "model_pool": config.get("model_pool", []),
+        "_runtime_config": config,
+        "_user_turn_count": sess.user_turn_count,
         "rag_context": "",
         "rag_sources": [],
         "rag_trace": [],
@@ -915,15 +1114,24 @@ def _execute_chat(session, bot: ChatbotModel, config: dict, scenes: list[dict],
         "events": [],
         "_all_scenes": scenes,
         "_llm_models": llm_models,
+        "_workspace_id": bot.workspace_id,
         "_rag_config": rag_config,
-        "_suggestion_enabled": bool(config.get("suggestion_enabled", False)),
+        "_suggestion_enabled": config["suggestion_enabled"],
+        "_short_term_memory_enabled": config["short_term_memory_enabled"],
+        "_long_term_memory_enabled": config["long_term_memory_enabled"],
+        "_user_message_public_id": user_message_id,
+        "_channel": channel,
+        "_request_id": request_id,
         "_intent_instructions": config.get("intent_instructions", ""),
-        "_handoff_keywords": config.get("handoff_keywords", []),
+        "_handoff_keywords": config["handoff_keywords"],
+        "_handoff_scene_ids": config["handoff_scene_ids"],
+        "_handoff_low_confidence_enabled": config["handoff_low_confidence_enabled"],
+        "_handoff_confidence_threshold": config["handoff_confidence_threshold"],
+        "_handoff_enabled": config["handoff_enabled"],
         "_handoff_config": config,
-        "_handoff_wait_time": int(config.get("handoff_wait_time", 60) or 60),
-        "_working_hours": config.get("working_hours", {"start": "09:00", "end": "18:00",
-                                                       "outside_policy": "bot_continues"}),
-        "_failure_policy": config.get("failure_policy", {}),
+        "_handoff_wait_time": config["handoff_wait_time"],
+        "_working_hours": config["working_hours"],
+        "_failure_policy": config["failure_policy"],
         "_user_role": user_role,
         "_version_id": version_id,
         "_experiment_id": experiment_id,
@@ -947,41 +1155,99 @@ def _execute_chat(session, bot: ChatbotModel, config: dict, scenes: list[dict],
     try:
         result = graph.invoke(state)
     except Exception as e:
+        session.rollback()
         latency = int((time.time() - started) * 1000)
-        request_id = log_request(
-            bot.id, user_id, session_key, None, "failure", latency,
-            version_id=version_id, experiment_id=experiment_id,
+        log_request(
+            bot.id, user_id, session_key_value, None, "failure", latency,
+            version_id=version_id, experiment_id=experiment_id, request_id=request_id,
         )
-        log_event(request_id, bot.id, user_id, session_key, "failure", {"error": str(e)})
+        log_event(request_id, bot.id, user_id, session_key_value, "failure", {"error": str(e)})
         raise HTTPException(500, f"Engine error: {e}")
 
     latency = int((time.time() - started) * 1000)
+    result = result if isinstance(result, dict) else {}
     response = result.get("final_response", "")
     primary = result.get("primary_scene") or {}
     scene_id = primary.get("scene_id") or primary.get("id") if isinstance(primary, dict) else None
     events = result.get("events", [])
-    request_id = log_request(
-        bot.id, user_id, session_key, scene_id, result.get("status", "ok"), latency,
+    status = result.get("status", "ok")
+    log_request(
+        bot.id, user_id, session_key_value, scene_id, status, latency,
         version_id=version_id, experiment_id=experiment_id,
         model_id=result.get("_model_id"),
         tool_calls=result.get("tool_calls", []),
-        rag_sources=result.get("rag_sources", []),
+        rag_sources=result.get("rag_sources", []), request_id=request_id,
     )
     for evt in events:
-        log_event(request_id, bot.id, user_id, session_key, evt.get("type", "unknown"), evt)
-    save_message(user_id, session_id, bot.id, "user", message)
-    save_message(user_id, session_id, bot.id, "assistant", response, scene_id)
+        log_event(request_id, bot.id, user_id, session_key_value, evt.get("type", "unknown"), evt)
+
+    assistant_message_id = None
+    if response:
+        assistant_message = add_message(
+            session, sess, "assistant", response, scene_id,
+            sender_type="bot" if status != "handoff" else "system",
+            channel=channel, request_id=request_id, memory_eligible=memory_eligible,
+        )
+        assistant_message_id = assistant_message.public_id
+    if status == "handoff":
+        queue_id = next(
+            (evt.get("queue_id") for evt in events if evt.get("type") == "handoff_queued"),
+            None,
+        )
+        handoff_status = "pending" if queue_id else "bot_continues"
+    else:
+        handoff_status = None
+    session.commit()
+
+    # Long-term memory extraction runs after the successful assistant message is
+    # persisted. Trial/preview channels and handoff/failed statuses skip it;
+    # extraction failures do not block the response.
+    memory_events = []
+    if status in ("ok", "partial") and assistant_message_id:
+        try:
+            from src.memory.long_term import maybe_extract_for_session
+            memory_result = maybe_extract_for_session(
+                session, sess, state=state, user_id=user_id, chatbot_id=bot.id,
+                channel=channel, request_id=request_id,
+            )
+            if memory_result and memory_result.get("status") == "success":
+                memory_events.append({
+                    "type": "memory_extract_success", "added": memory_result["added"],
+                    "model_id": memory_result.get("model_id"),
+                })
+                session.commit()
+            elif memory_result:
+                memory_events.append({"type": "memory_extract_skipped", **memory_result})
+        except Exception as exc:
+            memory_events.append({
+                "type": "memory_extract_failed", "error": str(exc)[:500],
+            })
+            session.rollback()
 
     return {
         "request_id": request_id,
         "session_id": session_id,
+        "session_key": session_key_value,
+        "user_message_id": user_message_id,
+        "assistant_message_id": assistant_message_id,
+        "channel": channel,
+        "handoff_status": handoff_status,
         "response": response,
         "matched_scene": primary.get("name") if isinstance(primary, dict) else None,
-        "matched_scenes": [s.get("name") for s in result.get("matched_scenes", []) if isinstance(s, dict)],
+        "matched_scenes": [
+            s["name"] for s in result.get("matched_scenes", [])
+            if isinstance(s, dict) and s.get("name")
+        ],
         "intent_recognition_mode": state["intent_recognition_mode"],
+        "scores": result.get("classification_scores", {}),
+        "aggregation_mode": state.get("aggregation_mode"),
+        "selected_model": result.get("_model_id"),
+        "rag_sources": result.get("rag_sources", []),
+        "rag_trace": result.get("rag_trace", []),
+        "tool_calls": result.get("tool_calls", []),
         "status": result.get("status", "ok"),
         "suggestions": result.get("suggestions", []),
-        "events": events,
+        "events": list(events) + memory_events,
         "version_id": version_id,
         "experiment_id": experiment_id,
     }
@@ -998,7 +1264,7 @@ def chat(body: ChatRequest, user: UserModel = Depends(require_manager)):
         config = dict(bot.draft_config_json or bot.config or {})
         return _execute_chat(
             session, bot, config, scenes, body.user_id, body.message,
-            body.session_id or uuid.uuid4().hex, user.role,
+            body.session_id or uuid.uuid4().hex, user.role, channel="console",
         )
     finally:
         session.close()
@@ -1008,6 +1274,7 @@ def chat(body: ChatRequest, user: UserModel = Depends(require_manager)):
 
 class TrialRequest(PydanticModel):
     message: str
+    session_id: str | None = None
     draft_config: dict | None = None
     draft_scenes: list[dict] | None = None
 
@@ -1018,6 +1285,7 @@ def trial_chat(bot_id: str, body: TrialRequest, user: UserModel = Depends(requir
     return run_trial(
         bot_id, user.id, body.message, user.role,
         draft_config=body.draft_config, draft_scenes=body.draft_scenes,
+        session_id=body.session_id,
     )
 
 
@@ -1045,11 +1313,15 @@ def publish(bot_id: str, user: UserModel = Depends(require_manager)):
         if failed_cases:
             raise HTTPException(400, "Publish blocked by test cases: " + "; ".join(failed_cases))
 
-        if not bot.slug:
-            bot.slug = _generate_slug(bot.name)
-        version = create_version(
-            session, bot, user.id, "publish", config=config, scenes=scenes
-        )
+        if not bot.slug or not _is_ascii_slug(bot.slug):
+            bot.slug = _generate_slug(bot.name, bot.id)  # 清理历史中文 slug
+        version = find_duplicate_version(session, bot.id, config, scenes)
+        if version is None:
+            version = create_version(
+                session, bot, user.id, "publish", config=config, scenes=scenes
+            )
+        else:
+            bot.config_version = version.version_no  # 复用内容完全相同的历史版本
         publish_version(session, bot, version, user.id)
         session.commit()
         log_audit(user.workspace_id, user.id, "publish_bot", "chatbot", bot.id,
@@ -1084,11 +1356,13 @@ def publish_info(bot_id: str, user: UserModel = Depends(require_manager)):
         ab = session.query(AbExperimentModel).filter_by(bot_id=bot.id, status="running").first()
         embed_url = f"/embed/{bot.id}" if bot.publish_status == "published" else ""
         keys = list_api_keys(bot.id, user.id)
+        # URL 标识只允许 ASCII；历史中文 slug 展示时回退为 bot id（重新发布后会永久修正）
+        url_slug = bot.slug if _is_ascii_slug(bot.slug) else bot.id
         return {
-            "bot_id": bot.id, "slug": bot.slug, "status": bot.publish_status,
+            "bot_id": bot.id, "slug": url_slug, "status": bot.publish_status,
             "version_id": bot.published_version_id,
             "version_no": version.version_no if version else None,
-            "chat_url": f"/chat/{bot.slug}" if bot.slug else "",
+            "chat_url": f"/chat/{url_slug}" if bot.publish_status == "published" else "",
             "embed_url": embed_url,
             "embed_code": f'<iframe src="{embed_url}" width="400" height="600" frameborder="0"></iframe>' if embed_url else "",
             "api_keys": keys,
@@ -1110,6 +1384,67 @@ def versions(bot_id: str, user: UserModel = Depends(require_manager)):
         session.close()
 
 
+class ArchiveVersionRequest(PydanticModel):
+    change_note: str = ""
+
+
+class VersionEditRequest(PydanticModel):
+    change_note: str | None = None
+    config: dict | None = None
+    scenes: list[dict] | None = None
+
+
+@app.post("/api/chatbots/{bot_id}/versions/archive")
+def archive_bot_version(bot_id: str, body: ArchiveVersionRequest,
+                       user: UserModel = Depends(require_manager)):
+    session = _session_scope()
+    try:
+        bot = _bot_for_user(session, bot_id, user)
+        result = archive_version(session, bot, user.id, body.change_note)
+        session.commit()
+        version = result["version"]
+        if not result["duplicate"]:
+            log_audit(user.workspace_id, user.id, "archive_version", "chatbot", bot.id,
+                      {"version_no": version.version_no})
+        return {
+            "id": version.id, "version_no": version.version_no,
+            "duplicate": result["duplicate"], "duplicate_no": result["duplicate_no"],
+        }
+    finally:
+        session.close()
+
+
+@app.put("/api/chatbots/{bot_id}/versions/{version_id}")
+def edit_bot_version(bot_id: str, version_id: str, body: VersionEditRequest,
+                     user: UserModel = Depends(require_manager)):
+    session = _session_scope()
+    try:
+        bot = _bot_for_user(session, bot_id, user)
+        version = update_version_record(
+            session, bot, version_id,
+            change_note=body.change_note, config=body.config, scenes=body.scenes,
+        )
+        session.commit()
+        return {"id": version.id, "version_no": version.version_no, "ok": True}
+    finally:
+        session.close()
+
+
+@app.delete("/api/chatbots/{bot_id}/versions/{version_id}")
+def remove_bot_version(bot_id: str, version_id: str,
+                       user: UserModel = Depends(require_manager)):
+    session = _session_scope()
+    try:
+        bot = _bot_for_user(session, bot_id, user)
+        result = delete_version_record(session, bot, version_id)
+        session.commit()
+        log_audit(user.workspace_id, user.id, "delete_version", "chatbot", bot.id,
+                  {"version_id": version_id})
+        return result
+    finally:
+        session.close()
+
+
 @app.get("/api/chatbots/{bot_id}/versions/compare")
 def compare_versions_api(bot_id: str, a: str, b: str, user: UserModel = Depends(require_manager)):
     session = _session_scope()
@@ -1120,12 +1455,21 @@ def compare_versions_api(bot_id: str, a: str, b: str, user: UserModel = Depends(
         session.close()
 
 
+class RollbackRequest(PydanticModel):
+    version_id: str | None = None
+
+
 @app.post("/api/chatbots/{bot_id}/rollback")
-def rollback(bot_id: str, version_id: str, user: UserModel = Depends(require_manager)):
+def rollback(bot_id: str, version_id: str | None = None,
+             body: RollbackRequest | None = None,
+             user: UserModel = Depends(require_manager)):
+    target_id = version_id or (body.version_id if body else None)
+    if not target_id:
+        raise HTTPException(400, "version_id is required")
     session = _session_scope()
     try:
         bot = _bot_for_user(session, bot_id, user)
-        result = rollback_version(session, bot, version_id, user.id)
+        result = rollback_version(session, bot, target_id, user.id)
         session.commit()
         log_audit(user.workspace_id, user.id, "rollback", "chatbot", bot.id, result)
         return result
@@ -1381,6 +1725,7 @@ class ToolBind(PydanticModel):
     params: dict = {}
     permission_scope: dict = {"type": "all", "values": []}
     failure_policy: dict = {}
+    idempotent: bool = False
 
 
 @app.post("/api/scenes/{scene_id}/tools")
@@ -1394,13 +1739,21 @@ def bind_tool(scene_id: str, body: ToolBind, user: UserModel = Depends(require_m
         tool = session.query(ToolModel).filter_by(id=body.tool_id, workspace_id=user.workspace_id).first()
         if not tool:
             raise HTTPException(404, "Tool not found")
+        policy = dict(body.failure_policy or {})
+        policy["idempotent"] = body.idempotent
+        if policy.get("action") in ("", "inherit"):
+            policy.pop("action", None)
+        policy_errors = validate_runtime_config({"failure_policy": {"tool": policy}})
+        if policy_errors:
+            raise HTTPException(400, "; ".join(policy_errors))
         binding = SceneToolModel(
             scene_id=scene_id, tool_id=body.tool_id, enabled=body.enabled,
             params_json=body.params, permission_scope_json=body.permission_scope,
-            failure_policy_json=body.failure_policy,
+            failure_policy_json=policy,
         )
         session.add(binding)
         session.commit()
+        invalidate_graph_cache(scene.chatbot_id)
         return {"id": binding.id}
     finally:
         session.close()
@@ -1414,7 +1767,53 @@ def list_scene_tools(scene_id: str, user: UserModel = Depends(require_manager)):
             ToolModel, SceneToolModel.tool_id == ToolModel.id
         ).filter(SceneToolModel.scene_id == scene_id).all()
         return [{"id": b.id, "tool_id": t.id, "name": t.name, "enabled": b.enabled,
-                 "permission_scope": b.permission_scope_json} for b, t in rows]
+                 "method": t.method, "params": b.params_json,
+                 "permission_scope": b.permission_scope_json,
+                 "failure_policy": b.failure_policy_json or {}} for b, t in rows]
+    finally:
+        session.close()
+
+
+class ToolBindingUpdate(PydanticModel):
+    enabled: bool | None = None
+    params: dict | None = None
+    permission_scope: dict | None = None
+    failure_policy: dict | None = None
+    idempotent: bool | None = None
+
+
+@app.put("/api/scene-tools/{binding_id}")
+def update_tool_binding(binding_id: str, body: ToolBindingUpdate,
+                        user: UserModel = Depends(require_manager)):
+    session = _session_scope()
+    try:
+        binding = session.query(SceneToolModel).filter_by(id=binding_id).first()
+        if not binding:
+            raise HTTPException(404, "Binding not found")
+        scene = session.query(SceneModel).filter_by(id=binding.scene_id).first()
+        if not scene:
+            raise HTTPException(404, "Scene not found")
+        _bot_for_user(session, scene.chatbot_id, user)
+        updates = body.model_dump(exclude_unset=True)
+        if "idempotent" in updates or "failure_policy" in updates:
+            policy = dict(updates.get("failure_policy", binding.failure_policy_json) or {})
+            if "idempotent" in updates:
+                policy["idempotent"] = updates["idempotent"]
+            if policy.get("action") in ("", "inherit"):
+                policy.pop("action", None)
+            errors = validate_runtime_config({"failure_policy": {"tool": policy}})
+            if errors:
+                raise HTTPException(400, "; ".join(errors))
+            binding.failure_policy_json = policy
+        if "enabled" in updates:
+            binding.enabled = updates["enabled"]
+        if "params" in updates:
+            binding.params_json = updates["params"]
+        if "permission_scope" in updates:
+            binding.permission_scope_json = updates["permission_scope"]
+        session.commit()
+        invalidate_graph_cache(scene.chatbot_id)
+        return {"id": binding.id, "failure_policy": binding.failure_policy_json}
     finally:
         session.close()
 
@@ -1426,8 +1825,12 @@ def unbind_tool(binding_id: str, user: UserModel = Depends(require_manager)):
         binding = session.query(SceneToolModel).filter_by(id=binding_id).first()
         if not binding:
             raise HTTPException(404, "Binding not found")
+        scene = session.query(SceneModel).filter_by(id=binding.scene_id).first()
+        bot_id = scene.chatbot_id if scene else None
         session.delete(binding)
         session.commit()
+        if bot_id:
+            invalidate_graph_cache(bot_id)
         return {"ok": True}
     finally:
         session.close()
@@ -1515,6 +1918,8 @@ class PublicChatRequest(PydanticModel):
     message: str
     user_id: str = "anonymous"
     session_id: str | None = None
+    channel: str = "web"
+    preview: bool = False
 
 
 @app.post("/api/public/chat/{identifier}")
@@ -1537,10 +1942,13 @@ async def public_chat(identifier: str, body: PublicChatRequest,
         scenes = runtime["scenes"] or serialize_scenes(session, bot.id)
         if not scenes:
             raise HTTPException(400, "Bot has no published scenes")
+        channel = "preview" if body.preview else ("embed" if body.channel == "embed" else "web")
+        user_id = f"preview:{body.user_id}" if body.preview else body.user_id
         return _execute_chat(
-            session, bot, config, scenes, body.user_id, body.message,
+            session, bot, config, scenes, user_id, body.message,
             body.session_id or uuid.uuid4().hex, "member",
             version_id=runtime["version_id"], experiment_id=runtime["experiment_id"],
+            channel=channel,
         )
     finally:
         session.close()
@@ -1675,7 +2083,10 @@ def spa_page():
 
 @app.get("/chat/{bot_slug}")
 def public_chat_page(bot_slug: str):
-    if not get_published_by_slug(bot_slug):
+    bot = get_published_by_slug(bot_slug)
+    if not bot:  # 兼容直接用 bot id 访问
+        bot = get_published_by_id(bot_slug)
+    if not bot:
         raise HTTPException(404, "Bot not found or not published")
     embed = DEMO_DIR / "embed.html"
     if embed.exists():

@@ -35,8 +35,15 @@ def memory_load_node(state: WorkflowState) -> dict:
     session_id = state["session_id"]
     bot_id = state["bot_id"]
 
-    short_msgs = get_session_messages(user_id, session_id, bot_id) or []
-    long_mem = get_long_term_memory(user_id, bot_id)
+    short_msgs = get_session_messages(
+        user_id, session_id, bot_id,
+        enabled=bool(state.get("_short_term_memory_enabled", True)),
+        exclude_public_id=state.get("_user_message_public_id"),
+    ) or []
+    long_mem = (
+        get_long_term_memory(user_id, bot_id)
+        if state.get("_long_term_memory_enabled", True) else ""
+    )
 
     messages = list(short_msgs)
     if long_mem:
@@ -95,13 +102,52 @@ def execute_scene(state: WorkflowState, scene: SceneInfo) -> dict:
     rag_sources = []
     rag_trace = []
     task_type = scene.get("task_type", "chat")
-    if task_type == "rag" and scene.get("kb_id"):
-        debug = retrieve_debug(state, scene["kb_id"])
-        rag_context = debug.get("context", "")
-        rag_sources = debug.get("sources", [])
-        rag_trace = debug.get("trace", [])
+    rag_failure_events = []
+    if task_type in ("rag", "agent_rag") and scene.get("kb_id"):
+        from src.guard.failure import execute_capability
 
-    tool_context, tool_events, tool_calls = invoke_scene_tools(state, normalized)
+        if task_type == "agent_rag":
+            state["_rag_config"] = {**(state.get("_rag_config") or {}), "agent_rag_enabled": True}
+
+        policy = (state.get("_failure_policy") or {}).get("rag", {})
+        result = execute_capability(
+            "rag", str(scene["kb_id"]), policy,
+            lambda: retrieve_debug(state, scene["kb_id"]),
+        )
+        rag_failure_events = result.events
+        if result.status == "success":
+            debug = result.value
+            rag_context = debug.get("context", "")
+            rag_sources = debug.get("sources", [])
+            rag_trace = debug.get("trace", [])
+        elif result.status == "degraded":
+            rag_context = ""
+            rag_sources = []
+        else:
+            return {
+                "final_response": result.response,
+                "status": "failed",
+                "failure_reason": result.error_category,
+                "rag_context": "", "rag_sources": [], "rag_trace": rag_trace,
+                "tool_calls": [], "events": rag_failure_events,
+                "_model_id": None,
+            }
+
+    tool_context, tool_events, tool_calls, tool_failed = invoke_scene_tools(state, normalized)
+    if tool_failed:
+        failure_event = next(
+            (e for e in reversed(tool_events) if e.get("type") == "capability_failure_final"), {}
+        )
+        return {
+            "final_response": failure_event.get("response")
+                or "工具服务暂时不可用，请稍后重试。",
+            "status": "failed",
+            "failure_reason": failure_event.get("error_category"),
+            "rag_context": rag_context, "rag_sources": rag_sources, "rag_trace": rag_trace,
+            "tool_calls": tool_calls,
+            "events": list(rag_failure_events) + list(tool_events),
+            "_model_id": None,
+        }
 
     system_prompt = scene.get("system_prompt", "")
     if rag_context:
@@ -152,11 +198,15 @@ def make_multi_scene_node(scenes: list[SceneInfo]):
         if not targets and state.get("primary_scene"):
             targets = [state["primary_scene"]]
 
-        results = [execute_scene(state, s) for s in targets]
-        for r in results:
-            if r.get("status") == "handoff":
-                r["events"] = list(state.get("events") or []) + list(r.get("events") or [])
-                return r
+        results = []
+        for target in targets:
+            result = execute_scene(state, target)
+            results.append(result)
+            if result.get("status") in ("handoff", "failed"):
+                result["events"] = list(state.get("events") or []) + list(result.get("events") or [])
+                result["rag_sources"] = result.get("rag_sources", [])
+                result["tool_calls"] = result.get("tool_calls", [])
+                return result
 
         mode = state.get("aggregation_mode") or "primary_with_supplement"
         response = _aggregate([r.get("final_response", "") for r in results], mode)
@@ -178,6 +228,9 @@ def make_multi_scene_node(scenes: list[SceneInfo]):
             "rag_sources": rag_sources,
             "tool_calls": tool_calls,
             "events": events,
+            "_model_id": next(
+                (r.get("_model_id") for r in results if r.get("_model_id")), None
+            ),
         }
 
     return multi_scene_node
